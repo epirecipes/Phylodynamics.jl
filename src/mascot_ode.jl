@@ -1,0 +1,951 @@
+# ==============================================================================
+# mascot_ode.jl
+# Exact Müller et al. (2018) Eq. 2 structured coalescent ODE solver (:MASCOT)
+# with adaptive Dormand-Prince RK45 (5(4) FSAL) step-size control, full
+# ForwardDiff.Dual compatibility (T <: Real), exact xF-independence, and
+# optional coalescent-conditioned backward kernel recording for `ace`.
+# ==============================================================================
+
+# Exact MASCOT coalescent node update without finite-population A[k] clamping on Y[k]
+function _update_alpha_mascot(
+    pu::AbstractVector{T1},
+    pv::AbstractVector{T2},
+    F::AbstractMatrix{T3},
+    Y::AbstractVector{T4};
+    min_y::Float64 = 1e-6
+) where {T1<:Real, T2<:Real, T3<:Real, T4<:Real}
+    T = promote_type(Float64, T1, T2, T3, T4)
+    m = length(Y)
+    pa = zeros(T, m)
+    corate = zero(T)
+    min_y_T = T(min_y)
+    @inbounds for k in 1:m
+        Yk = _primal_val(Y[k]) > min_y ? T(Y[k]) : min_y_T
+        inv_Yk = one(T) / Yk
+        pu_k = T(pu[k]) * inv_Yk
+        pv_k = T(pv[k]) * inv_Yk
+        s_v = zero(T)
+        s_u = zero(T)
+        for l in 1:m
+            fkl = T(F[k, l])
+            if _primal_val(fkl) != 0.0 || fkl != zero(T)
+                Yl = _primal_val(Y[l]) > min_y ? T(Y[l]) : min_y_T
+                inv_Yl = one(T) / Yl
+                s_v += fkl * (T(pv[l]) * inv_Yl)
+                s_u += fkl * (T(pu[l]) * inv_Yl)
+            end
+        end
+        val = pu_k * s_v + pv_k * s_u
+        pa[k] = val
+        corate += val
+    end
+    cr_val = _primal_val(corate)
+    if cr_val > 0.0 && isfinite(cr_val)
+        inv_cr = one(T) / corate
+        @inbounds for k in 1:m
+            pa[k] *= inv_cr
+        end
+    else
+        fill!(pa, T(1.0 / m))
+        corate = zero(T)
+    end
+    return pa, corate
+end
+
+@inline function _load_mascot_rates!(
+    R::Matrix{T},
+    phi_sym::Matrix{T},
+    tfgy::TFGY{T},
+    idx::Int,
+    min_y::Float64
+)::Bool where {T<:Real}
+    F = tfgy.Fs[idx]
+    G = tfgy.Gs[idx]
+    Y = tfgy.Ys[idx]
+    m = length(Y)
+    min_y_T = T(min_y)
+    is_diag = true
+    @inbounds for l in 1:m
+        Yl = _primal_val(Y[l]) > min_y ? Y[l] : min_y_T
+        inv_Yl = one(T) / Yl
+        col_sum = zero(T)
+        for k in 1:m
+            if k != l
+                r = (F[k, l] + G[k, l]) * inv_Yl
+                R[k, l] = r
+                col_sum += r
+                Yk = _primal_val(Y[k]) > min_y ? Y[k] : min_y_T
+                ps = (F[k, l] + F[l, k]) / (Yk * Yl)
+                phi_sym[k, l] = ps
+                if _primal_val(ps) != 0.0
+                    is_diag = false
+                end
+            else
+                R[k, k] = zero(T)
+                phi_sym[k, k] = (T(2.0) * F[k, k]) * (inv_Yl * inv_Yl)
+            end
+        end
+        R[l, l] = -col_sum
+    end
+    return is_diag
+end
+
+# Exact Müller et al. (2018) Eq. 2 RHS for general (possibly off-diagonal) phi_sym
+@inline function _mascot_rhs_general!(
+    dP::AbstractMatrix{T},
+    P::AbstractMatrix{T},
+    R::Matrix{T},
+    phi_sym::Matrix{T},
+    A::Vector{T},
+    c_buf::Vector{T},
+    is_diag_phi::Bool,
+    m::Int,
+    n::Int
+)::T where {T<:Real}
+    z_T = zero(T)
+    half_T = T(0.5)
+    @inbounds for k in 1:m
+        s = z_T
+        for z in 1:n
+            s += P[k, z]
+        end
+        A[k] = s
+    end
+    dL = z_T
+    if is_diag_phi
+        @inbounds for z in 1:n
+            cbar = z_T
+            for k in 1:m
+                pkz = P[k, z]
+                rem = A[k] - pkz
+                rem = _primal_val(rem) > 0.0 ? rem : z_T
+                ckz = phi_sym[k, k] * rem
+                c_buf[k] = ckz
+                cbar += pkz * ckz
+            end
+            dL += half_T * cbar
+            for k in 1:m
+                mig = z_T
+                for l in 1:m
+                    mig += R[k, l] * P[l, z]
+                end
+                dP[k, z] = mig - P[k, z] * (c_buf[k] - cbar)
+            end
+        end
+    else
+        @inbounds for z in 1:n
+            cbar = z_T
+            for k in 1:m
+                ckz = z_T
+                for l in 1:m
+                    rem = A[l] - P[l, z]
+                    rem = _primal_val(rem) > 0.0 ? rem : z_T
+                    ckz += phi_sym[k, l] * rem
+                end
+                c_buf[k] = ckz
+                cbar += P[k, z] * ckz
+            end
+            dL += half_T * cbar
+            for k in 1:m
+                mig = z_T
+                for l in 1:m
+                    mig += R[k, l] * P[l, z]
+                end
+                dP[k, z] = mig - P[k, z] * (c_buf[k] - cbar)
+            end
+        end
+    end
+    return dL
+end
+
+# Fast diagonal-coal_rate Müller et al. (2018) Eq. 2 RHS (zero allocations, ForwardDiff-compatible)
+@inline function _mascot_rhs_diag!(
+    dP::AbstractMatrix{T},
+    P::AbstractMatrix{T},
+    R::Matrix{T},
+    coal_rate::Vector{T},
+    A::Vector{T},
+    c_buf::Vector{T},
+    m::Int,
+    n::Int
+)::T where {T<:Real}
+    z_T = zero(T)
+    half_T = T(0.5)
+    @inbounds for k in 1:m
+        s = z_T
+        for z in 1:n
+            s += P[k, z]
+        end
+        A[k] = s
+    end
+    dL = z_T
+    @inbounds for z in 1:n
+        cbar = z_T
+        for k in 1:m
+            pkz = P[k, z]
+            rem = A[k] - pkz
+            rem = _primal_val(rem) > 0.0 ? rem : z_T
+            ckz = coal_rate[k] * rem
+            c_buf[k] = ckz
+            cbar += pkz * ckz
+        end
+        dL += half_T * cbar
+        for k in 1:m
+            mig = z_T
+            for l in 1:m
+                mig += R[k, l] * P[l, z]
+            end
+            dP[k, z] = mig - P[k, z] * (c_buf[k] - cbar)
+        end
+    end
+    return dL
+end
+
+# Accumulate one coalescent-conditioned backward kernel step (Strang step matching accepted RK45 step)
+@inline function _accumulate_mascot_kernels!(
+    B_mats::Vector{Matrix{Float64}},
+    P_mid::AbstractMatrix{Float64},
+    R::Matrix{Float64},
+    phi_sym::Matrix{Float64},
+    is_diag::Bool,
+    dh::Float64,
+    A_k::Vector{Float64},
+    surv_vec::Vector{Float64},
+    tmp_B1::Matrix{Float64},
+    tmp_B2::Matrix{Float64},
+    m::Int,
+    n::Int
+)
+    P_half = exp((0.5 * dh) .* R)
+    @inbounds for k in 1:m
+        s = 0.0
+        for z in 1:n
+            s += P_mid[k, z]
+        end
+        A_k[k] = s
+    end
+    @inbounds for z in 1:n
+        if is_diag
+            for k in 1:m
+                rem = max(0.0, A_k[k] - P_mid[k, z])
+                surv_vec[k] = exp(-dh * phi_sym[k, k] * rem)
+            end
+        else
+            for k in 1:m
+                ckz = 0.0
+                for l in 1:m
+                    rem = max(0.0, A_k[l] - P_mid[l, z])
+                    ckz += phi_sym[k, l] * rem
+                end
+                surv_vec[k] = exp(-dh * ckz)
+            end
+        end
+        mul!(tmp_B1, P_half, B_mats[z])
+        for j in 1:m, k in 1:m
+            tmp_B1[k, j] *= surv_vec[k]
+        end
+        mul!(tmp_B2, P_half, tmp_B1)
+        mx = maximum(tmp_B2)
+        if mx > 0.0
+            inv_mx = 1.0 / mx
+            for j in 1:m, k in 1:m
+                B_mats[z][k, j] = max(0.0, tmp_B2[k, j] * inv_mx)
+            end
+        else
+            B_mats[z] .= max.(0.0, tmp_B2)
+        end
+    end
+    return nothing
+end
+
+# Adaptive Dormand-Prince RK45 (5(4) FSAL) integrator for constant diagonal island MASCOT ODE.
+# Generic over T <: Real so ForwardDiff.Dual derivatives propagate through every stage cleanly.
+function _dopri5_mascot_diag!(
+    P::AbstractMatrix{T},
+    P_tmp::AbstractMatrix{T},
+    P_new::AbstractMatrix{T},
+    k1::AbstractMatrix{T},
+    k2::AbstractMatrix{T},
+    k3::AbstractMatrix{T},
+    k4::AbstractMatrix{T},
+    k5::AbstractMatrix{T},
+    k6::AbstractMatrix{T},
+    k7::AbstractMatrix{T},
+    R::Matrix{T},
+    coal_rate::Vector{T},
+    A::Vector{T},
+    c_buf::Vector{T},
+    h0::Float64,
+    h1::Float64,
+    rtol::Float64,
+    atol::Float64;
+    B_mats::Union{Nothing,Vector{Matrix{Float64}}} = nothing
+)::T where {T<:Real}
+    m, n = size(P)
+    dt_tot = h1 - h0
+    z_T = zero(T)
+    (dt_tot <= 0.0 || n == 0) && return z_T
+
+    # Ensure initial columns are non-negative and normalized
+    @inbounds for z in 1:n
+        s = z_T
+        for k in 1:m
+            v = P[k, z]
+            v = _primal_val(v) > 0.0 ? v : z_T
+            P[k, z] = v
+            s += v
+        end
+        if _primal_val(s) > 0.0
+            inv_s = one(T) / s
+            for k in 1:m
+                P[k, z] *= inv_s
+            end
+        end
+    end
+
+    dL1 = _mascot_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
+
+    # Initial step-size estimate strictly from primal values (smooth & deterministic under ForwardDiff)
+    max_rate = 0.0
+    @inbounds for k in 1:m
+        tot = (-_primal_val(R[k, k])) + _primal_val(coal_rate[k]) * _primal_val(A[k])
+        tot > max_rate && (max_rate = tot)
+    end
+    dh_min = max(1e-12, dt_tot * 1e-9)
+    dh = max_rate > 0.0 ? min(dt_tot, 1.0 / max_rate) : dt_tot
+    dh = max(dh, min(dh_min, dt_tot))
+    neg_tol = -max(10.0 * atol, 1e-3)
+
+    h = h0
+    L = z_T
+    steps = 0
+    max_steps = 50_000
+    h_eps = 1e-14 * max(1.0, abs(h1))
+
+    # Optional kernel-recording scratch buffers (only for Float64)
+    rec_k = (B_mats !== nothing && T === Float64)
+    phi_diag_f = rec_k ? diagm(0 => Float64[_primal_val(coal_rate[k]) for k in 1:m]) : zeros(Float64, 0, 0)
+    A_k_f = rec_k ? zeros(Float64, m) : Float64[]
+    surv_f = rec_k ? zeros(Float64, m) : Float64[]
+    tmp_B1 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+    tmp_B2 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+
+    # Dormand-Prince 5(4) coefficients
+    a21 = 1.0 / 5.0
+    a31 = 3.0 / 40.0;        a32 = 9.0 / 40.0
+    a41 = 44.0 / 45.0;       a42 = -56.0 / 15.0;       a43 = 32.0 / 9.0
+    a51 = 19372.0 / 6561.0;  a52 = -25360.0 / 2187.0;  a53 = 64448.0 / 6561.0;  a54 = -212.0 / 729.0
+    a61 = 9017.0 / 3168.0;   a62 = -355.0 / 33.0;      a63 = 46732.0 / 5247.0;  a64 = 49.0 / 176.0;    a65 = -5103.0 / 18656.0
+    b1  = 35.0 / 384.0;      b3  = 500.0 / 1113.0;     b4  = 125.0 / 192.0;     b5  = -2187.0 / 6784.0; b6 = 11.0 / 84.0
+    e1  = 71.0 / 57600.0;    e3  = -71.0 / 16695.0;    e4  = 71.0 / 1920.0;     e5  = -17253.0 / 339200.0; e6 = 22.0 / 525.0; e7 = -1.0 / 40.0
+
+    while h < h1 - h_eps && steps < max_steps
+        rem_h = h1 - h
+        if dh > rem_h
+            dh = rem_h
+        end
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a21 * k1[k, z])
+        end
+        dL2 = _mascot_rhs_diag!(k2, P_tmp, R, coal_rate, A, c_buf, m, n)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a31 * k1[k, z] + a32 * k2[k, z])
+        end
+        dL3 = _mascot_rhs_diag!(k3, P_tmp, R, coal_rate, A, c_buf, m, n)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a41 * k1[k, z] + a42 * k2[k, z] + a43 * k3[k, z])
+        end
+        dL4 = _mascot_rhs_diag!(k4, P_tmp, R, coal_rate, A, c_buf, m, n)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a51 * k1[k, z] + a52 * k2[k, z] + a53 * k3[k, z] + a54 * k4[k, z])
+        end
+        dL5 = _mascot_rhs_diag!(k5, P_tmp, R, coal_rate, A, c_buf, m, n)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a61 * k1[k, z] + a62 * k2[k, z] + a63 * k3[k, z] + a64 * k4[k, z] + a65 * k5[k, z])
+        end
+        dL6 = _mascot_rhs_diag!(k6, P_tmp, R, coal_rate, A, c_buf, m, n)
+
+        min_p = Inf
+        bad = false
+        @inbounds for z in 1:n, k in 1:m
+            v = P[k, z] + dh * (b1 * k1[k, z] + b3 * k3[k, z] + b4 * k4[k, z] + b5 * k5[k, z] + b6 * k6[k, z])
+            P_new[k, z] = v
+            vp = _primal_val(v)
+            if !isfinite(vp)
+                bad = true
+            elseif vp < min_p
+                min_p = vp
+            end
+        end
+        L_new = L + dh * (b1 * dL1 + b3 * dL3 + b4 * dL4 + b5 * dL5 + b6 * dL6)
+        if !isfinite(_primal_val(L_new))
+            bad = true
+        end
+
+        if (bad || min_p < neg_tol) && dh > dh_min
+            dh = max(dh_min, 0.25 * dh)
+            steps += 1
+            continue
+        end
+
+        dL7 = _mascot_rhs_diag!(k7, P_new, R, coal_rate, A, c_buf, m, n)
+
+        err = 0.0
+        @inbounds for z in 1:n, k in 1:m
+            eij = dh * (e1 * _primal_val(k1[k, z]) + e3 * _primal_val(k3[k, z]) + e4 * _primal_val(k4[k, z]) +
+                        e5 * _primal_val(k5[k, z]) + e6 * _primal_val(k6[k, z]) + e7 * _primal_val(k7[k, z]))
+            sc = atol + rtol * max(abs(_primal_val(P[k, z])), abs(_primal_val(P_new[k, z])))
+            r = abs(eij) / sc
+            r > err && (err = r)
+        end
+        eL = dh * (e1 * _primal_val(dL1) + e3 * _primal_val(dL3) + e4 * _primal_val(dL4) +
+                   e5 * _primal_val(dL5) + e6 * _primal_val(dL6) + e7 * _primal_val(dL7))
+        scL = atol + rtol * min(0.1, max(abs(_primal_val(L)), abs(_primal_val(L_new))))
+        rL = abs(eL) / scL
+        rL > err && (err = rL)
+
+        steps += 1
+        if (isfinite(err) && err <= 1.0) || dh <= dh_min
+            if rec_k
+                @inbounds for z in 1:n, k in 1:m
+                    P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
+                end
+                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_diag_f, true, dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
+            end
+            h += dh
+            L = L_new
+            max_corr = 0.0
+            @inbounds for z in 1:n
+                s = z_T
+                for k in 1:m
+                    v = P_new[k, z]
+                    v = _primal_val(v) > 0.0 ? v : z_T
+                    P[k, z] = v
+                    s += v
+                end
+                if _primal_val(s) > 0.0
+                    inv_s = one(T) / s
+                    for k in 1:m
+                        v = P[k, z] * inv_s
+                        d = abs(_primal_val(v) - _primal_val(P_new[k, z]))
+                        d > max_corr && (max_corr = d)
+                        P[k, z] = v
+                    end
+                end
+            end
+
+            if h < h1 - h_eps
+                if max_corr <= 1e-12
+                    @inbounds for z in 1:n, k in 1:m
+                        k1[k, z] = k7[k, z]
+                    end
+                    dL1 = dL7
+                else
+                    dL1 = _mascot_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
+                end
+                fac = err > 0.0 ? clamp(0.9 * err^(-0.2), 0.2, 5.0) : 5.0
+                dh = max(dh_min, dh * fac)
+            end
+        else
+            fac = isfinite(err) ? clamp(0.9 * err^(-0.2), 0.1, 0.5) : 0.25
+            dh = max(dh_min, dh * fac)
+        end
+    end
+
+    return L
+end
+
+"""
+    solvePikMASCOT(tfgy::TFGY{T}, h0::Float64, h1::Float64, pik0::AbstractMatrix;
+                   rtol::Float64=1e-4, atol::Float64=1e-6, min_y::Float64=1e-6,
+                   record_kernels::Bool=false)
+
+Integrate lineage state probabilities `Pik` and cumulative coalescent hazard `L` over `[h0, h1]`
+using the exact Müller et al. (2018) Eq. 2 MASCOT structured coalescent ODE with an adaptive
+Dormand–Prince RK45 (5(4) FSAL) step-size controller and positivity/renormalisation projection.
+
+Fully compatible with `ForwardDiff.Dual` (`T <: Real`) and exact `xF`-independence on equilibrium
+and skyline island models. When `record_kernels = true` (`T === Float64`), also returns per-lineage
+coalescent-conditioned backward transition kernels `B` for exact backward–forward smoothing in [`ace`](@ref).
+"""
+function solvePikMASCOT(
+    tfgy::TFGY{T},
+    h0::Float64,
+    h1::Float64,
+    pik0::AbstractMatrix{<:Real};
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6,
+    record_kernels::Bool = false
+) where {T<:Real}
+    m, n = size(pik0)
+    dt_tot = h1 - h0
+    z_T = zero(T)
+    if dt_tot <= 0.0 || n == 0
+        P0 = Matrix{T}(pik0)
+        if record_kernels
+            return (pik = P0, L = z_T, B = [Matrix{Float64}(I, m, m) for _ in 1:n])
+        end
+        return (pik = P0, L = z_T)
+    end
+
+    hres = length(tfgy.times)
+    treeT = abs(tfgy.times[1] - tfgy.times[end])
+    dt_grid = hres > 1 ? abs(tfgy.times[2] - tfgy.times[1]) : dt_tot
+
+    idx0 = _fgy_index_at_height(h0, hres, treeT)
+    idx1 = _fgy_index_at_height(h1, hres, treeT)
+    is_const = true
+    if idx0 != idx1
+        lo, hi = minmax(idx0, idx1)
+        F0, G0, Y0 = tfgy.Fs[lo], tfgy.Gs[lo], tfgy.Ys[lo]
+        for idx in (lo + 1):hi
+            if tfgy.Fs[idx] != F0 || tfgy.Gs[idx] != G0 || tfgy.Ys[idx] != Y0
+                is_const = false
+                break
+            end
+        end
+    end
+
+    R = zeros(T, m, m)
+    phi_sym = zeros(T, m, m)
+    A = zeros(T, m)
+    c_buf = zeros(T, m)
+
+    P = Matrix{T}(pik0)
+    @inbounds for z in 1:n
+        s = z_T
+        for k in 1:m
+            v = P[k, z]
+            v = _primal_val(v) > 0.0 ? v : z_T
+            P[k, z] = v
+            s += v
+        end
+        if _primal_val(s) > 0.0
+            inv_s = one(T) / s
+            for k in 1:m
+                P[k, z] *= inv_s
+            end
+        end
+    end
+
+    P_tmp = similar(P)
+    P_new = similar(P)
+    k1 = similar(P)
+    k2 = similar(P)
+    k3 = similar(P)
+    k4 = similar(P)
+    k5 = similar(P)
+    k6 = similar(P)
+    k7 = similar(P)
+
+    B_mats = (record_kernels && T === Float64) ? [Matrix{Float64}(I, m, m) for _ in 1:n] : nothing
+
+    last_idx = idx0
+    is_diag = _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y)
+
+    # Fast path: constant diagonal TFGY on [h0, h1]
+    if is_const && is_diag
+        coal_rate = T[phi_sym[k, k] for k in 1:m]
+        L = _dopri5_mascot_diag!(
+            P, P_tmp, P_new, k1, k2, k3, k4, k5, k6, k7,
+            R, coal_rate, A, c_buf, h0, h1, rtol, atol;
+            B_mats = B_mats
+        )
+        return record_kernels ? (pik = P, L = L, B = B_mats === nothing ? [Matrix{Float64}(I, m, m) for _ in 1:n] : B_mats) : (pik = P, L = L)
+    end
+
+    dh_max = is_const ? dt_tot : max(1e-12, dt_grid)
+    dh_min = max(1e-12, dt_tot * 1e-9)
+    neg_tol = -max(10.0 * atol, 1e-3)
+
+    dL1 = _mascot_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n)
+
+    max_rate = 0.0
+    @inbounds for k in 1:m
+        ck = 0.0
+        for l in 1:m
+            ck += _primal_val(phi_sym[k, l]) * _primal_val(A[l])
+        end
+        tot = (-_primal_val(R[k, k])) + ck
+        tot > max_rate && (max_rate = tot)
+    end
+    dh = min(dh_max, dt_tot)
+    if max_rate > 0.0
+        dh = min(dh, 1.0 / max_rate)
+    end
+    dh = max(dh, min(dh_min, dt_tot))
+
+    h = h0
+    L = z_T
+    steps = 0
+    max_steps = 50_000
+    h_eps = 1e-14 * max(1.0, abs(h1))
+
+    rec_k = (B_mats !== nothing && T === Float64)
+    A_k_f = rec_k ? zeros(Float64, m) : Float64[]
+    surv_f = rec_k ? zeros(Float64, m) : Float64[]
+    tmp_B1 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+    tmp_B2 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+
+    a21 = 1.0 / 5.0
+    a31 = 3.0 / 40.0;        a32 = 9.0 / 40.0
+    a41 = 44.0 / 45.0;       a42 = -56.0 / 15.0;       a43 = 32.0 / 9.0
+    a51 = 19372.0 / 6561.0;  a52 = -25360.0 / 2187.0;  a53 = 64448.0 / 6561.0;  a54 = -212.0 / 729.0
+    a61 = 9017.0 / 3168.0;   a62 = -355.0 / 33.0;      a63 = 46732.0 / 5247.0;  a64 = 49.0 / 176.0;    a65 = -5103.0 / 18656.0
+    b1  = 35.0 / 384.0;      b3  = 500.0 / 1113.0;     b4  = 125.0 / 192.0;     b5  = -2187.0 / 6784.0; b6 = 11.0 / 84.0
+    e1  = 71.0 / 57600.0;    e3  = -71.0 / 16695.0;    e4  = 71.0 / 1920.0;     e5  = -17253.0 / 339200.0; e6 = 22.0 / 525.0; e7 = -1.0 / 40.0
+
+    @inline function eval_at!(dst, state, h_eval)
+        if !is_const
+            idx = _fgy_index_at_height(h_eval, hres, treeT)
+            if idx != last_idx
+                is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx, min_y)
+                last_idx = idx
+            end
+        end
+        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag, m, n)
+    end
+
+    while h < h1 - h_eps && steps < max_steps
+        rem_h = h1 - h
+        if dh > rem_h
+            dh = rem_h
+        end
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a21 * k1[k, z])
+        end
+        dL2 = eval_at!(k2, P_tmp, h + 0.2 * dh)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a31 * k1[k, z] + a32 * k2[k, z])
+        end
+        dL3 = eval_at!(k3, P_tmp, h + 0.3 * dh)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a41 * k1[k, z] + a42 * k2[k, z] + a43 * k3[k, z])
+        end
+        dL4 = eval_at!(k4, P_tmp, h + 0.8 * dh)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a51 * k1[k, z] + a52 * k2[k, z] + a53 * k3[k, z] + a54 * k4[k, z])
+        end
+        dL5 = eval_at!(k5, P_tmp, h + (8.0 / 9.0) * dh)
+
+        @inbounds for z in 1:n, k in 1:m
+            P_tmp[k, z] = P[k, z] + dh * (a61 * k1[k, z] + a62 * k2[k, z] + a63 * k3[k, z] + a64 * k4[k, z] + a65 * k5[k, z])
+        end
+        dL6 = eval_at!(k6, P_tmp, h + dh)
+
+        min_p = Inf
+        bad = false
+        @inbounds for z in 1:n, k in 1:m
+            v = P[k, z] + dh * (b1 * k1[k, z] + b3 * k3[k, z] + b4 * k4[k, z] + b5 * k5[k, z] + b6 * k6[k, z])
+            P_new[k, z] = v
+            vp = _primal_val(v)
+            if !isfinite(vp)
+                bad = true
+            elseif vp < min_p
+                min_p = vp
+            end
+        end
+        L_new = L + dh * (b1 * dL1 + b3 * dL3 + b4 * dL4 + b5 * dL5 + b6 * dL6)
+        if !isfinite(_primal_val(L_new))
+            bad = true
+        end
+
+        if (bad || min_p < neg_tol) && dh > dh_min
+            dh = max(dh_min, 0.25 * dh)
+            steps += 1
+            continue
+        end
+
+        dL7 = eval_at!(k7, P_new, h + dh)
+
+        err = 0.0
+        @inbounds for z in 1:n, k in 1:m
+            eij = dh * (e1 * _primal_val(k1[k, z]) + e3 * _primal_val(k3[k, z]) + e4 * _primal_val(k4[k, z]) +
+                        e5 * _primal_val(k5[k, z]) + e6 * _primal_val(k6[k, z]) + e7 * _primal_val(k7[k, z]))
+            sc = atol + rtol * max(abs(_primal_val(P[k, z])), abs(_primal_val(P_new[k, z])))
+            r = abs(eij) / sc
+            r > err && (err = r)
+        end
+        eL = dh * (e1 * _primal_val(dL1) + e3 * _primal_val(dL3) + e4 * _primal_val(dL4) +
+                   e5 * _primal_val(dL5) + e6 * _primal_val(dL6) + e7 * _primal_val(dL7))
+        scL = atol + rtol * min(0.1, max(abs(_primal_val(L)), abs(_primal_val(L_new))))
+        rL = abs(eL) / scL
+        rL > err && (err = rL)
+
+        steps += 1
+        if (isfinite(err) && err <= 1.0) || dh <= dh_min
+            if rec_k
+                if !is_const
+                    idx_m = _fgy_index_at_height(h + 0.5 * dh, hres, treeT)
+                    if idx_m != last_idx
+                        is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx_m, min_y)
+                        last_idx = idx_m
+                    end
+                end
+                @inbounds for z in 1:n, k in 1:m
+                    P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
+                end
+                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_sym, is_diag, dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
+            end
+            h += dh
+            L = L_new
+            max_corr = 0.0
+            @inbounds for z in 1:n
+                s = z_T
+                for k in 1:m
+                    v = P_new[k, z]
+                    v = _primal_val(v) > 0.0 ? v : z_T
+                    P[k, z] = v
+                    s += v
+                end
+                if _primal_val(s) > 0.0
+                    inv_s = one(T) / s
+                    for k in 1:m
+                        v = P[k, z] * inv_s
+                        d = abs(_primal_val(v) - _primal_val(P_new[k, z]))
+                        d > max_corr && (max_corr = d)
+                        P[k, z] = v
+                    end
+                end
+            end
+
+            if h < h1 - h_eps
+                if max_corr <= 1e-12 && (is_const || _fgy_index_at_height(h, hres, treeT) == last_idx)
+                    @inbounds for z in 1:n, k in 1:m
+                        k1[k, z] = k7[k, z]
+                    end
+                    dL1 = dL7
+                else
+                    dL1 = eval_at!(k1, P, h)
+                end
+                fac = err > 0.0 ? clamp(0.9 * err^(-0.2), 0.2, 5.0) : 5.0
+                dh = min(dh_max, max(dh_min, dh * fac))
+            end
+        else
+            fac = isfinite(err) ? clamp(0.9 * err^(-0.2), 0.1, 0.5) : 0.25
+            dh = max(dh_min, dh * fac)
+        end
+    end
+
+    if record_kernels
+        return (pik = P, L = L, B = B_mats === nothing ? [Matrix{Float64}(I, m, m) for _ in 1:n] : B_mats)
+    end
+    return (pik = P, L = L)
+end
+
+"""
+    mascot_colik(bdt::DatedTree, Ne::AbstractVector{<:Real}, m_back::AbstractMatrix{<:Real};
+                 rtol::Float64=1e-4, atol::Float64=1e-6, maxHeight::Float64=Inf,
+                 returnTree::Bool=false)
+
+Direct fast-path evaluation of the exact Müller et al. (2018) Eq. 2 MASCOT structured coalescent
+log-likelihood for a constant equilibrium island model with effective population sizes `Ne[k]`
+and backward-in-time migration rates `m_back[l, k]` (rate of a lineage moving backwards in time
+from deme `l` to deme `k`, matching `theta["mu\$(l)\$(k)"]` in [`gen_island_model`](@ref)).
+
+Bypasses `TFGY` construction and the `xF` scaling parameter altogether, preallocating Dormand–Prince
+RK45 work buffers once across the entire tree, and supports `ForwardDiff.Dual` inputs seamlessly.
+"""
+function mascot_colik(
+    bdt_in::DatedTree,
+    Ne::AbstractVector{T1},
+    m_back::AbstractMatrix{T2};
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    maxHeight::Float64 = Inf,
+    returnTree::Bool = false,
+    eventTimes::Union{Nothing,Vector{Float64}} = nothing,
+    extantAtEvent_list::Union{Nothing,Vector{Vector{Int}}} = nothing,
+    nodesAtHeight::Union{Nothing,Vector{Vector{Int}}} = nothing
+) where {T1<:Real, T2<:Real}
+    T = promote_type(Float64, T1, T2)
+    m = bdt_in.m
+    length(Ne) == m || throw(DimensionMismatch("Expected Ne of length $m, got $(length(Ne))"))
+    size(m_back) == (m, m) || throw(DimensionMismatch("Expected m_back of size ($m, $m), got $(size(m_back))"))
+    if T !== Float64 && returnTree
+        throw(ArgumentError("returnTree=true requires Float64 parameters, got $T"))
+    end
+
+    bdt = returnTree ? deepcopy(bdt_in) : bdt_in
+    z_T = zero(T)
+
+    coal_rate = Vector{T}(undef, m)
+    @inbounds for k in 1:m
+        nek = T(Ne[k])
+        nek_p = _primal_val(nek)
+        if nek_p <= 0.0 || !isfinite(nek_p)
+            return returnTree ? (loglik = -Inf, tree = bdt) : T(-Inf)
+        end
+        coal_rate[k] = one(T) / nek
+    end
+
+    R = zeros(T, m, m)
+    @inbounds for l in 1:m
+        col_sum = z_T
+        for k in 1:m
+            if k != l
+                r = T(m_back[l, k])
+                rp = _primal_val(r)
+                if rp < 0.0 || !isfinite(rp)
+                    return returnTree ? (loglik = -Inf, tree = bdt) : T(-Inf)
+                end
+                R[k, l] = r
+                col_sum += r
+            end
+        end
+        R[l, l] = -col_sum
+    end
+
+    ntot = bdt.n + bdt.Nnode
+    mstates = fill(T(NaN), m, ntot)
+    @inbounds for j in 1:bdt.n, k in 1:m
+        mstates[k, j] = T(bdt.sampleStates[j, k])
+    end
+    if returnTree
+        fill!(bdt.lstates, NaN)
+        bdt.lstates[:, 1:bdt.n] .= transpose(bdt.sampleStates)
+        bdt.mstates .= bdt.lstates
+        fill!(bdt.ustates, 0.0)
+        empty!(bdt.lnS)
+        empty!(bdt.lnr)
+        empty!(bdt.ih)
+    end
+
+    if eventTimes === nothing || extantAtEvent_list === nothing || nodesAtHeight === nothing
+        et = sort!(unique(bdt.heights))
+        if isfinite(maxHeight)
+            filter!(h -> h <= maxHeight, et)
+        end
+        ext_list, nah = eventTimes2extant(et, bdt.heights, bdt.parentheight)
+    else
+        et = eventTimes
+        ext_list = extantAtEvent_list
+        nah = nodesAtHeight
+    end
+
+    # Preallocate Dormand-Prince RK45 work buffers once across the entire tree
+    max_ext = bdt.n
+    P_buf  = zeros(T, m, max_ext)
+    P_tmp  = zeros(T, m, max_ext)
+    P_new  = zeros(T, m, max_ext)
+    k1_buf = zeros(T, m, max_ext)
+    k2_buf = zeros(T, m, max_ext)
+    k3_buf = zeros(T, m, max_ext)
+    k4_buf = zeros(T, m, max_ext)
+    k5_buf = zeros(T, m, max_ext)
+    k6_buf = zeros(T, m, max_ext)
+    k7_buf = zeros(T, m, max_ext)
+    A_buf  = zeros(T, m)
+    c_buf  = zeros(T, m)
+    pa_buf = zeros(T, m)
+    A_trace = Vector{Float64}[]
+
+    L = z_T
+    loglik = z_T
+
+    for ih in 1:(length(et) - 1)
+        h0 = et[ih]
+        h1 = et[ih + 1]
+        extantLines = ext_list[ih]
+        nextant = length(extantLines)
+        nextant == 0 && continue
+
+        @inbounds for j in 1:nextant
+            u = extantLines[j]
+            for k in 1:m
+                P_buf[k, j] = mstates[k, u]
+            end
+        end
+
+        L_int = _dopri5_mascot_diag!(
+            view(P_buf, :, 1:nextant),
+            view(P_tmp, :, 1:nextant),
+            view(P_new, :, 1:nextant),
+            view(k1_buf, :, 1:nextant),
+            view(k2_buf, :, 1:nextant),
+            view(k3_buf, :, 1:nextant),
+            view(k4_buf, :, 1:nextant),
+            view(k5_buf, :, 1:nextant),
+            view(k6_buf, :, 1:nextant),
+            view(k7_buf, :, 1:nextant),
+            R, coal_rate, A_buf, c_buf,
+            h0, h1, rtol, atol
+        )
+        if !isfinite(_primal_val(L_int))
+            return returnTree ? (loglik = -Inf, tree = bdt) : T(-Inf)
+        end
+        L += L_int
+
+        @inbounds for j in 1:nextant
+            u = extantLines[j]
+            for k in 1:m
+                mstates[k, u] = P_buf[k, j]
+            end
+        end
+
+        newNodes = [u for u in nah[ih + 1] if u > bdt.n]
+        isempty(newNodes) && continue
+
+        for alpha in _new_nodes_order(newNodes, extantLines, bdt)
+            u = bdt.daughters[alpha, 1]
+            v = bdt.daughters[alpha, 2]
+            corate = z_T
+            @inbounds for k in 1:m
+                val = mstates[k, u] * mstates[k, v] * coal_rate[k]
+                pa_buf[k] = val
+                corate += val
+            end
+            cr_p = _primal_val(corate)
+            if cr_p <= 0.0 || !isfinite(cr_p) || !isfinite(_primal_val(L))
+                return returnTree ? (loglik = -Inf, tree = bdt) : T(-Inf)
+            end
+            inv_cr = one(T) / corate
+            @inbounds for k in 1:m
+                pa_k = pa_buf[k] * inv_cr
+                pa_buf[k] = pa_k
+                mstates[k, alpha] = pa_k
+            end
+
+            loglik += log(corate) - L
+            if !isfinite(_primal_val(loglik))
+                return returnTree ? (loglik = -Inf, tree = bdt) : T(-Inf)
+            end
+
+            if returnTree
+                bdt.coalescentRates[alpha] = Float64(corate)
+                bdt.lstates[:, alpha] .= Float64.(pa_buf)
+                bdt.mstates[:, alpha] .= Float64.(pa_buf)
+                A_now = zeros(Float64, m)
+                @inbounds for j in 1:nextant
+                    for k in 1:m
+                        A_now[k] += Float64(P_buf[k, j])
+                    end
+                end
+                push!(A_trace, A_now)
+                push!(bdt.lnS, -Float64(L))
+                push!(bdt.lnr, log(Float64(corate)))
+                push!(bdt.ih, h1)
+            end
+            L = z_T
+        end
+    end
+
+    if returnTree
+        bdt.mstates .= Float64.(mstates)
+        if !isempty(A_trace)
+            bdt.A = reduce(vcat, [transpose(a) for a in A_trace])
+        end
+        return (loglik = Float64(loglik), tree = bdt)
+    end
+    return loglik
+end

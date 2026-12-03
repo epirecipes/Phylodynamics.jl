@@ -7,6 +7,7 @@ using SciMLBase
 using StableRNGs
 using DataFrames
 using CSV
+using LinearAlgebra
 
 include("documentation.jl")
 include("generic_framework.jl")
@@ -163,6 +164,215 @@ include("coalescent_symbolics.jl")
         y1_nodes = [u for u in (bdt_isl_ace.n + 1):(bdt_isl_ace.n + bdt_isl_ace.Nnode) if bdt_isl_ace.lstates[1, u] > 0.9]
         @test !isempty(y1_nodes)
         @test all(u -> bdt_isl_ace.acestates[1, u] > 0.9, y1_nodes)
+
+        # Forward-rate vs backward-rate exact equivalence in gen_island_model
+        dm_back = gen_island_model(["Y1", "Y2"]; rate_mode=:backward)
+        dm_fwd  = gen_island_model(["Y1", "Y2"]; rate_mode=:forward)
+        ne1_v, ne2_v = 3.5, 14.0
+        f12_v, f21_v = 0.25, 0.08
+        # Backward rate l -> k equals forward rate k -> l times Ne_k / Ne_l
+        mu21_v = f12_v * ne1_v / ne2_v
+        mu12_v = f21_v * ne2_v / ne1_v
+        th_fwd  = Dict("Ne1" => ne1_v, "Ne2" => ne2_v, "f12" => f12_v, "f21" => f21_v)
+        th_back = Dict("Ne1" => ne1_v, "Ne2" => ne2_v, "mu21" => mu21_v, "mu12" => mu12_v)
+        tfgy_fwd  = dm_fwd(th_fwd, nothing, -10.0, bdt2.maxSampleTime; res=10)
+        tfgy_back = dm_back(th_back, nothing, -10.0, bdt2.maxSampleTime; res=10)
+        @test maximum(abs.(tfgy_fwd.Gs[1] .- tfgy_back.Gs[1])) < 1e-10
+        ll_fwd_eq  = colik_pik_fgy(bdt2, tfgy_fwd; likelihood=:PL2)
+        ll_back_eq = colik_pik_fgy(bdt2, tfgy_back; likelihood=:PL2)
+        @test abs(ll_fwd_eq - ll_back_eq) < 1e-12
+
+        # Padé(6,6) generic matrix exponential accuracy vs LinearAlgebra.exp
+        A_test = [-1.8 0.6 0.4; 0.9 -1.1 0.5; 0.9 0.5 -0.9]
+        @test maximum(abs.(Phylodynamics._mat_exp_generic(BigFloat.(A_test)) .- exp(A_test))) < 1e-13
+
+        # ForwardDiff gradient of colik_pik_fgy vs central finite differences (< 1e-5)
+        x_grad = [log(2.5), log(8.0), log(0.15), log(0.07)]
+        for lik in (:PL2, :PL1, :QL)
+            f_ll = function (x)
+                th = Dict("Ne1" => exp(x[1]), "Ne2" => exp(x[2]), "f12" => exp(x[3]), "f21" => exp(x[4]))
+                tfgy = dm_fwd(th, nothing, -10.0, bdt2.maxSampleTime; res=10)
+                return colik_pik_fgy(bdt2, tfgy; likelihood=lik, step_size_res=10)
+            end
+            g_ad = Phylodynamics.ForwardDiff.gradient(f_ll, x_grad)
+            h_fd = 1e-5
+            g_fd = [begin
+                xp = copy(x_grad); xm = copy(x_grad)
+                xp[i] += h_fd; xm[i] -= h_fd
+                (f_ll(xp) - f_ll(xm)) / (2 * h_fd)
+            end for i in 1:length(x_grad)]
+            @test all(isfinite, g_ad)
+            @test maximum(abs.(g_ad .- g_fd)) < 1e-5
+        end
+
+        # Forward-rate MAP + hierarchical LBFGS + Laplace/Hessian CIs
+        # Verify MAP prior prevents Ne/rate boundary blow-up even on sparse-migration Model 1 tree
+        prior_map = (log_ne_mean = 1.0, log_ne_sd = 2.0, log_rate_mean = -2.3, log_rate_sd = 1.25)
+        fit_map = phylandml(
+            t1;
+            likelihood = :PL2,
+            rate_mode = :forward,
+            prior = prior_map,
+            optimizer = :lbfgs,
+            hierarchical_init = true,
+            use_autodiff = true,
+            maxiters = 100
+        )
+        @test isfinite(fit_map.loglik)
+        @test all(k -> 1e-3 < fit_map.coef[k] < 1e3, fit_map.demes)
+        @test all(x -> -10.0 < x < 6.0, fit_map.logcoef[(length(fit_map.demes) + 1):end])
+
+        lci = laplace_confint_phylandml(fit_map; prior = prior_map, rate_mode = :forward, likelihood = :PL2)
+        @test nrow(lci.table) == length(fit_map.logcoef)
+        @test lci.method in (:forwarddiff, :forwarddiff_fd)
+        @test all(isfinite, lci.table.ci_lower) && all(isfinite, lci.table.ci_upper)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(lci.table))
+
+        # Multi-threaded phylogenetic tree-ensemble pooling (boot_phylandml & ensemble_island_coalescent)
+        function _scale_tree_branches(tr::PhyloTree, scale::Float64)
+            PhyloTree(
+                copy(tr.edge),
+                tr.edge_length .* scale,
+                copy(tr.tip_label),
+                copy(tr.tip_state),
+                copy(tr.node_state),
+                tr.node_time .* scale,
+                tr.nnode,
+                tr.true_jumps_12,
+                tr.true_jumps_21,
+                tr.true_jump_times_12 .* scale,
+                tr.true_jump_times_21 .* scale
+            )
+        end
+        trees_ens = PhyloTree[
+            _scale_tree_branches(t2, 0.9),
+            _scale_tree_branches(t2, 1.0),
+            _scale_tree_branches(t2, 1.15)
+        ]
+
+        boot_par = boot_phylandml(
+            trees_ens;
+            parallel = true,
+            compute_rubin = true,
+            likelihood = :PL2,
+            rate_mode = :forward,
+            prior = prior_map,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        @test length(boot_par.fits) == 3
+        @test boot_par.demes == ["Y1", "Y2"]
+        @test nrow(boot_par.ci) == 4
+        @test all(k -> haskey(boot_par.root_probs, k), boot_par.demes)
+        @test isapprox(sum(values(boot_par.root_probs)), 1.0; atol=1e-9)
+        @test all(v -> 0.0 <= v <= 1.0, values(boot_par.root_probs))
+        @test size(boot_par.mean_jumps) == (2, 2)
+        @test all(boot_par.jumps_q025 .<= boot_par.jumps_q975 .+ 1e-12)
+        @test all(x -> x >= 0.0 && isfinite(x), boot_par.mean_jumps)
+        @test boot_par.rubin !== nothing
+        @test nrow(boot_par.rubin) == 4
+
+        ens_par = ensemble_island_coalescent(
+            trees_ens;
+            parallel = true,
+            compute_laplace = true,
+            rate_mode = :forward,
+            prior = prior_map,
+            likelihood = :PL2,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        ens_ser = ensemble_island_coalescent(
+            trees_ens;
+            parallel = false,
+            compute_laplace = true,
+            rate_mode = :forward,
+            prior = prior_map,
+            likelihood = :PL2,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        @test ens_par isa IslandEnsembleFit
+        @test ens_par.n_trees == 3
+        @test nrow(ens_par.summary) == 4
+        @test all(isfinite, ens_par.summary.estimate)
+        @test all(isfinite, ens_par.summary.ci_lower) && all(isfinite, ens_par.summary.ci_upper)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_par.summary))
+        @test all(f -> 0.0 <= f <= 1.0, ens_par.f_tree_var)
+        @test any(f -> f > 0.0, ens_par.f_tree_var)
+        @test isapprox(sum(values(ens_par.root_probs)), 1.0; atol=1e-9)
+        @test all(v -> 0.0 <= v <= 1.0, values(ens_par.root_probs))
+        @test size(ens_par.mean_jumps) == (2, 2)
+        @test all(isapprox.(ens_par.rubin_var_total, ens_par.rubin_var_within .+ (1.0 + 1.0 / 3.0) .* ens_par.rubin_var_between; rtol=1e-12, atol=1e-12))
+        @test isapprox(ens_par.rubin_log_mean, ens_ser.rubin_log_mean; atol=1e-10, rtol=1e-10)
+        @test isapprox(ens_par.rubin_var_total, ens_ser.rubin_var_total; atol=1e-10, rtol=1e-10)
+        @test isapprox(ens_par.mean_jumps, ens_ser.mean_jumps; atol=1e-10, rtol=1e-10)
+        for d in ens_par.demes
+            @test isapprox(ens_par.root_probs[d], ens_ser.root_probs[d]; atol=1e-10)
+        end
+
+        # Exact adaptive :MASCOT ODE (Müller et al. 2018 Eq. 2), xF-independence, and ForwardDiff gradient
+        ll_mascot_tfgy = colik(bdt2, th_contrast, dm_isl; t0=-10.0, res=10, likelihood=:MASCOT)
+        ll_mascot_direct = mascot_colik(bdt2, [0.5, 50.0], [0.0 0.1; 0.05 0.0])
+        @test isfinite(ll_mascot_tfgy) && isfinite(ll_mascot_direct)
+        @test abs(ll_mascot_tfgy - ll_mascot_direct) < 1e-6
+        dm_isl_xf1 = gen_island_model(["Y1", "Y2"]; xF=1.0)
+        dm_isl_xf7 = gen_island_model(["Y1", "Y2"]; xF=1e7)
+        @test abs(colik(bdt2, th_contrast, dm_isl_xf1; t0=-10.0, res=10, likelihood=:MASCOT) - ll_mascot_direct) < 1e-6
+        @test abs(colik(bdt2, th_contrast, dm_isl_xf7; t0=-10.0, res=10, likelihood=:MASCOT) - ll_mascot_direct) < 1e-6
+
+        # Verify ForwardDiff.gradient through mascot_colik matches central finite differences
+        function _mascot_obj_ad(lp)
+            Ne_v = [exp(lp[1]), exp(lp[2])]
+            mb = [zero(lp[1]) exp(lp[3]); exp(lp[4]) zero(lp[1])]
+            return mascot_colik(bdt2, Ne_v, mb; rtol=1e-7, atol=1e-9)
+        end
+        lp_test = [log(0.8), log(25.0), log(0.12), log(0.06)]
+        g_ad_m = ForwardDiff.gradient(_mascot_obj_ad, lp_test)
+        g_fd_m = zeros(4)
+        for i in 1:4
+            xp = copy(lp_test); xp[i] += 1e-5
+            xm = copy(lp_test); xm[i] -= 1e-5
+            g_fd_m[i] = (_mascot_obj_ad(xp) - _mascot_obj_ad(xm)) / 2e-5
+        end
+        @test all(isfinite, g_ad_m)
+        @test maximum(abs.(g_ad_m .- g_fd_m)) < 1e-4
+
+        # Coalescent-conditioned ace + Van Loan CTMC branch jumps vs uniformisation stochastic mapping
+        tfgy_m = dm_isl(th_contrast, nothing, -10.0, bdt2.maxSampleTime; res=20)
+        bdt_ace_m = ace(bdt2, tfgy_m; likelihood=:MASCOT, conditioned=true)
+        @test length(bdt_ace_m.edge_joints) == size(bdt2.tree.edge, 1)
+        @test all(isapprox.(sum(bdt_ace_m.acestates; dims=1), 1.0; atol=1e-6))
+        J_vl = expected_branch_jumps(bdt_ace_m, tfgy_m; direction=:backward)
+        smap = stochastic_map_jumps(bdt_ace_m, tfgy_m; n_maps=120, rng=StableRNG(2026), direction=:backward)
+        @test all(isfinite, J_vl) && all(>=(0.0), J_vl)
+        @test isapprox(sum(smap.mean), sum(J_vl); rtol=0.10)
+
+        # Piecewise-constant Skyline GMRF island model (with exact :MASCOT ODE + ForwardDiff)
+        dm_sky_const = gen_skyline_island_model(["Y1", "Y2"], 3; rate_mode=:backward)
+        ll_sky_eq = colik(bdt2, th_contrast, dm_sky_const; t0=-10.0, res=30, likelihood=:MASCOT)
+        @test abs(ll_sky_eq - ll_mascot_direct) < 1e-5
+        fit_sky = skyline_island_ml(
+            t2; n_epochs=3, likelihood=:MASCOT, rate_mode=:forward,
+            prior=(log_ne_mean=1.0, log_ne_sd=2.0, gmrf_sd=0.5, log_rate_mean=-2.3, log_rate_sd=1.25),
+            maxiters=60, use_autodiff=true, jump_method=:vanloan
+        )
+        @test fit_sky isa SkylineIslandFit
+        @test isfinite(fit_sky.loglik) && isfinite(fit_sky.logpost)
+        @test size(fit_sky.ne_matrix) == (2, 3)
+        @test isapprox(sum(fit_sky.root_probs), 1.0; atol=1e-6)
+        @test all(isfinite, fit_sky.expected_jumps)
+
+        # Combined :MASCOT + ForwardDiff + Van Loan + Rubin-pooled ensemble
+        ens_mascot = ensemble_island_coalescent(
+            trees_ens; parallel=true, compute_laplace=true,
+            rate_mode=:forward, prior=prior_map, likelihood=:MASCOT,
+            optimizer=:lbfgs, maxiters=80, jump_method=:vanloan
+        )
+        @test ens_mascot isa IslandEnsembleFit
+        @test all(isfinite, ens_mascot.summary.estimate)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_mascot.summary))
+        @test isapprox(sum(values(ens_mascot.root_probs)), 1.0; atol=1e-9)
     end
 
     @testset "6. Reference Data Verification" begin

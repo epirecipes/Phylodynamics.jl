@@ -85,19 +85,30 @@ export PhyloTree,
        rco_finite_size_correction2!,
        solvePikL0,
        solvePikL1,
+       solvePikMASCOT,
        solveQAL,
        solveQfwd0,
        colik,
        colik_pik,
        colik_pik_fgy,
+       mascot_colik,
        ace,
+       expected_ctmc_jumps,
+       expected_branch_jumps,
+       stochastic_map_jumps,
        gen_island_model,
+       gen_skyline_island_model,
        tips2states,
        PhylandFit,
        PhylandProfile,
+       SkylineIslandFit,
+       IslandEnsembleFit,
        phylandml,
+       skyline_island_ml,
        confint_phylandml,
+       laplace_confint_phylandml,
        boot_phylandml,
+       ensemble_island_coalescent,
        island_coalescent_ml,
        confint_island_coalescent,
        boot_island_coalescent,
@@ -127,6 +138,9 @@ export PhyloTree,
 include("types_and_trees.jl")
 include("coalescent_base.jl")
 include("phydynr_phyland.jl")
+include("mascot_ode.jl")
+include("stochastic_mapping.jl")
+include("skyline_island.jl")
 include("reaction_network.jl")
 include("remaster.jl")
 include("coalescent_moments.jl")

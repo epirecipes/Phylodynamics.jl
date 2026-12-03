@@ -2045,20 +2045,425 @@ function laplace_confint_phylandml(
     )
 end
 
-"""
-    boot_phylandml(trees::Vector{PhyloTree}; kwargs...)
+function _phyland_param_labels(fit::PhylandFit, rate_mode::Symbol)
+    m = length(fit.demes)
+    mig_ids = sort!(unique([fit.design[k, l] for k in 1:m for l in 1:m if k != l && fit.design[k, l] > 0]))
+    p = length(fit.logcoef)
+    labels = Vector{String}(undef, p)
+    for k in 1:m
+        labels[k] = fit.demes[k]
+    end
+    for (pos, id) in enumerate(mig_ids)
+        pairs = Tuple{Int,Int}[]
+        for a in 1:m, b in 1:m
+            if a != b && fit.design[a, b] == id
+                push!(pairs, (a, b))
+            end
+        end
+        if length(pairs) == 1
+            a, b = pairs[1]
+            labels[m + pos] = rate_mode === :forward ?
+                "$(fit.demes[a])->$(fit.demes[b])" :
+                "$(fit.demes[b])->$(fit.demes[a])"
+        else
+            labels[m + pos] = fit.param_names[m + pos]
+        end
+    end
+    return labels
+end
 
-Bootstrap `phylandml` across a collection of trees (ported from `phyland::boot.phylandml`).
+function _phyland_ensemble_root_and_jumps(fits::Vector{PhylandFit})
+    B = length(fits)
+    demes = copy(fits[1].demes)
+    m = length(demes)
+    rp_mat = zeros(Float64, m, B)
+    jumps_arr = zeros(Float64, m, m, B)
+
+    for b in 1:B
+        f = fits[b]
+        f.demes == demes || throw(ArgumentError("All trees in an ensemble must share identical sorted demes; tree $b has $(f.demes) vs $(demes)"))
+        r_idx = f.bdt.n + 1
+        p_root = [Float64(f.bdt.acestates[k, r_idx]) for k in 1:m]
+        s = sum(p_root)
+        if isfinite(s) && s > 0.0
+            p_root .= max.(p_root, 0.0)
+            s2 = sum(p_root)
+            if s2 > 0.0
+                p_root ./= s2
+            else
+                p_root .= 1.0 / m
+            end
+        else
+            p_root .= 1.0 / m
+        end
+        rp_mat[:, b] .= p_root
+        jumps_arr[:, :, b] .= f.expected_jumps
+    end
+
+    root_probs = Dict{String,Float64}()
+    root_probs_sd = Dict{String,Float64}()
+    root_probs_q025 = Dict{String,Float64}()
+    root_probs_q975 = Dict{String,Float64}()
+    for k in 1:m
+        vals = view(rp_mat, k, :)
+        root_probs[demes[k]] = mean(vals)
+        root_probs_sd[demes[k]] = B > 1 ? std(vals) : 0.0
+        root_probs_q025[demes[k]] = quantile(vals, 0.025)
+        root_probs_q975[demes[k]] = quantile(vals, 0.975)
+    end
+    # Ensure exact simplex sum despite floating-point rounding
+    rp_sum = sum(values(root_probs))
+    if isfinite(rp_sum) && rp_sum > 0.0
+        for d in demes
+            root_probs[d] /= rp_sum
+        end
+    end
+
+    mean_jumps = zeros(Float64, m, m)
+    jumps_q025 = zeros(Float64, m, m)
+    jumps_q975 = zeros(Float64, m, m)
+    for a in 1:m, b_idx in 1:m
+        vals = view(jumps_arr, a, b_idx, :)
+        mean_jumps[a, b_idx] = mean(vals)
+        jumps_q025[a, b_idx] = quantile(vals, 0.025)
+        jumps_q975[a, b_idx] = quantile(vals, 0.975)
+    end
+
+    return (
+        demes = demes,
+        root_probs = root_probs,
+        root_probs_sd = root_probs_sd,
+        root_probs_q025 = root_probs_q025,
+        root_probs_q975 = root_probs_q975,
+        mean_jumps = mean_jumps,
+        jumps_q025 = jumps_q025,
+        jumps_q975 = jumps_q975
+    )
+end
+
+function _phyland_rubin_pool(
+    fits::Vector{PhylandFit},
+    laplaces::Union{Nothing,Vector{Any}},
+    rate_mode::Symbol,
+    level::Float64
+)
+    B = length(fits)
+    pnames = copy(fits[1].param_names)
+    labels = _phyland_param_labels(fits[1], rate_mode)
+    p = length(pnames)
+    for b in 2:B
+        fits[b].param_names == pnames || throw(ArgumentError("Parameter mismatch in tree $b: $(fits[b].param_names) vs $(pnames)"))
+    end
+
+    theta_mat = Matrix{Float64}(undef, p, B)
+    for b in 1:B
+        theta_mat[:, b] .= fits[b].logcoef
+    end
+    nat_mat = exp.(theta_mat)
+
+    log_mean = [mean(view(theta_mat, i, :)) for i in 1:p]
+    var_between = [B > 1 ? var(view(theta_mat, i, :); corrected=true) : 0.0 for i in 1:p]
+    var_within = zeros(Float64, p)
+    if laplaces !== nothing
+        for i in 1:p
+            var_within[i] = mean(max(Float64(laplaces[b].cov[i, i]), 0.0) for b in 1:B)
+        end
+    end
+    between_inflated = (1.0 + 1.0 / B) .* var_between
+    var_total = var_within .+ between_inflated
+    f_tree_var = [var_total[i] > 0.0 ? clamp(between_inflated[i] / var_total[i], 0.0, 1.0) : 0.0 for i in 1:p]
+    log_se = [sqrt(max(var_total[i], 0.0)) for i in 1:p]
+
+    z = quantile(Normal(), 0.5 + level / 2.0)
+    est = exp.(log_mean)
+    ci_lo = [exp(log_mean[i] - z * log_se[i]) for i in 1:p]
+    ci_hi = [exp(log_mean[i] + z * log_se[i]) for i in 1:p]
+    emp_med = [median(view(nat_mat, i, :)) for i in 1:p]
+    emp_q025 = [quantile(view(nat_mat, i, :), 0.025) for i in 1:p]
+    emp_q975 = [quantile(view(nat_mat, i, :), 0.975) for i in 1:p]
+    emp_mean = [mean(view(nat_mat, i, :)) for i in 1:p]
+
+    summary_df = DataFrame(
+        param = pnames,
+        label = labels,
+        estimate = est,
+        ci_lower = ci_lo,
+        ci_upper = ci_hi,
+        median = emp_med,
+        q025 = emp_q025,
+        q975 = emp_q975,
+        mean = emp_mean,
+        log_mean = log_mean,
+        var_within = var_within,
+        var_between = var_between,
+        var_total = var_total,
+        log_se = log_se,
+        f_tree_var = f_tree_var
+    )
+
+    return (
+        summary = summary_df,
+        param_names = pnames,
+        param_labels = labels,
+        log_mean = log_mean,
+        var_within = var_within,
+        var_between = var_between,
+        var_total = var_total,
+        f_tree_var = f_tree_var
+    )
+end
+
 """
-function boot_phylandml(trees::Vector{PhyloTree}; kwargs...)
-    fits = [phylandml(tr; kwargs...) for tr in trees]
+    IslandEnsembleFit
+
+Result from [`ensemble_island_coalescent`](@ref) pooling island-model fits across a
+collection of phylogenetic trees using Rubin's rules (`Var_total = mean(Var_within) + (1 + 1/B) * Var_between`).
+
+Fields:
+- `summary::DataFrame`: pooled estimates (`estimate`, `ci_lower`, `ci_upper`), empirical ensemble
+  summaries (`median`, `q025`, `q975`, `mean`), log-scale Rubin variance decomposition
+  (`log_mean`, `var_within`, `var_between`, `var_total`, `log_se`), and fraction of variance due to
+  phylogenetic uncertainty (`f_tree_var`).
+- `demes`, `param_names`, `param_labels`, `rate_mode`, `n_trees`, `level`, `compute_laplace`
+- `fits::Vector{PhylandFit}`: individual per-tree fits
+- `laplace::Union{Nothing,Vector{Any}}`: per-tree Laplace covariance results (when `compute_laplace=true`)
+- `logliks::Vector{Float64}`: per-tree fitted log-likelihood / log-posterior values
+- `root_probs`, `root_probs_sd`, `root_probs_q025`, `root_probs_q975`: ensemble root state probabilities
+- `mean_jumps`, `jumps_q025`, `jumps_q975`: ensemble expected migration jump matrices
+- `rubin_log_mean`, `rubin_var_within`, `rubin_var_between`, `rubin_var_total`, `f_tree_var`
+"""
+struct IslandEnsembleFit
+    summary::DataFrame
+    demes::Vector{String}
+    param_names::Vector{String}
+    param_labels::Vector{String}
+    rate_mode::Symbol
+    n_trees::Int
+    level::Float64
+    compute_laplace::Bool
+    fits::Vector{PhylandFit}
+    laplace::Union{Nothing,Vector{Any}}
+    logliks::Vector{Float64}
+    root_probs::Dict{String,Float64}
+    root_probs_sd::Dict{String,Float64}
+    root_probs_q025::Dict{String,Float64}
+    root_probs_q975::Dict{String,Float64}
+    mean_jumps::Matrix{Float64}
+    jumps_q025::Matrix{Float64}
+    jumps_q975::Matrix{Float64}
+    rubin_log_mean::Vector{Float64}
+    rubin_var_within::Vector{Float64}
+    rubin_var_between::Vector{Float64}
+    rubin_var_total::Vector{Float64}
+    f_tree_var::Vector{Float64}
+end
+
+function Base.show(io::IO, ens::IslandEnsembleFit)
+    print(
+        io,
+        "IslandEnsembleFit(n_trees=$(ens.n_trees), demes=$(ens.demes), rate_mode=:$(ens.rate_mode), ",
+        "mean_loglik=$(round(mean(ens.logliks), digits=3)), mean_f_tree_var=$(round(mean(ens.f_tree_var), digits=3)))"
+    )
+end
+
+"""
+    ensemble_island_coalescent(trees::Vector{PhyloTree}; parallel=true, compute_laplace=true,
+                               rate_mode=:forward,
+                               prior=(log_ne_mean=1.0, log_ne_sd=2.0, log_rate_mean=-2.3, log_rate_sd=1.25),
+                               likelihood=:PL2, level=0.95, step_size_res=10, use_autodiff=true,
+                               kwargs...) -> IslandEnsembleFit
+
+Fit equilibrium structured island-coalescent models across an ensemble of phylogenetic trees
+(e.g., thinned posterior or bootstrap trees) in parallel using `Threads.@threads`, and pool
+within-tree Laplace variance and between-tree phylogenetic variance on the log-parameter scale
+via Rubin's rules:
+
+- Pooled log-mean: ``\\bar{\\theta} = \\frac{1}{B} \\sum_{b=1}^B \\hat{\\theta}_b``
+- Within-tree variance: ``\\bar{W} = \\frac{1}{B} \\sum_{b=1}^B \\widehat{\\mathrm{Var}}(\\hat{\\theta}_b)``
+- Between-tree variance: ``V_B = \\frac{1}{B-1} \\sum_{b=1}^B (\\hat{\\theta}_b - \\bar{\\theta})^2``
+- Total variance: ``T = \\bar{W} + (1 + 1/B) V_B``
+- Fraction of variance from phylogenetic uncertainty: ``f_{\\text{tree}} = (1 + 1/B) V_B / T``
+
+Also aggregates ensemble empirical quantiles (`median`, `q025`, `q975`), ensemble-averaged root
+state probabilities (`root_probs`), and expected migration jump matrices (`mean_jumps`,
+`jumps_q025`, `jumps_q975`).
+"""
+function ensemble_island_coalescent(
+    trees::Vector{PhyloTree};
+    parallel::Bool = true,
+    compute_laplace::Bool = true,
+    rate_mode::Symbol = :forward,
+    prior::Union{Nothing,NamedTuple} = (
+        log_ne_mean = 1.0,
+        log_ne_sd = 2.0,
+        log_rate_mean = -2.3,
+        log_rate_sd = 1.25
+    ),
+    likelihood::Symbol = :PL2,
+    level::Float64 = 0.95,
+    step_size_res::Real = 10,
+    use_autodiff::Bool = true,
+    kwargs...
+)::IslandEnsembleFit
+    B = length(trees)
+    B >= 1 || throw(ArgumentError("trees must contain at least one PhyloTree"))
+
+    fits = Vector{PhylandFit}(undef, B)
+    laplaces = compute_laplace ? Vector{Any}(undef, B) : nothing
+
+    function _run_tree(b::Int)
+        fit_b = phylandml(
+            trees[b];
+            likelihood = likelihood,
+            rate_mode = rate_mode,
+            prior = prior,
+            use_autodiff = use_autodiff,
+            kwargs...
+        )
+        fits[b] = fit_b
+        if compute_laplace
+            laplaces[b] = laplace_confint_phylandml(
+                fit_b;
+                prior = prior,
+                rate_mode = rate_mode,
+                likelihood = likelihood,
+                step_size_res = step_size_res,
+                level = level,
+                use_autodiff = use_autodiff
+            )
+        end
+        return nothing
+    end
+
+    if parallel && Threads.nthreads() > 1 && B > 1
+        Threads.@threads for b in 1:B
+            _run_tree(b)
+        end
+    else
+        for b in 1:B
+            _run_tree(b)
+        end
+    end
+
+    rj = _phyland_ensemble_root_and_jumps(fits)
+    rubin = _phyland_rubin_pool(fits, laplaces, rate_mode, level)
+    logliks = [f.loglik for f in fits]
+
+    return IslandEnsembleFit(
+        rubin.summary,
+        rj.demes,
+        rubin.param_names,
+        rubin.param_labels,
+        rate_mode,
+        B,
+        level,
+        compute_laplace,
+        fits,
+        laplaces,
+        logliks,
+        rj.root_probs,
+        rj.root_probs_sd,
+        rj.root_probs_q025,
+        rj.root_probs_q975,
+        rj.mean_jumps,
+        rj.jumps_q025,
+        rj.jumps_q975,
+        rubin.log_mean,
+        rubin.var_within,
+        rubin.var_between,
+        rubin.var_total,
+        rubin.f_tree_var
+    )
+end
+
+"""
+    boot_phylandml(trees::Vector{PhyloTree}; parallel=true, compute_rubin=false,
+                   level=0.95, step_size_res=10, kwargs...)
+
+Fit `phylandml` across a collection of trees (ported and extended from `phyland::boot.phylandml`).
+Uses `Threads.@threads` when `parallel=true` and `Threads.nthreads() > 1`.
+
+Returns a `NamedTuple` containing:
+- `ci::DataFrame`: per-parameter `mean`, `median`, `q025`, `q975` across trees
+- `fits::Vector{PhylandFit}`: individual tree fits
+- `demes::Vector{String}`: sorted deme names
+- `root_probs::Dict{String,Float64}`: ensemble-averaged root state probabilities
+- `mean_jumps::Matrix{Float64}`, `jumps_q025::Matrix{Float64}`, `jumps_q975::Matrix{Float64}`
+- `rubin::Union{Nothing,DataFrame}`: Rubin-pooled summary table when `compute_rubin=true`
+"""
+function boot_phylandml(
+    trees::Vector{PhyloTree};
+    parallel::Bool = true,
+    compute_rubin::Bool = false,
+    level::Float64 = 0.95,
+    step_size_res::Real = 10,
+    kwargs...
+)
+    B = length(trees)
+    B >= 1 || throw(ArgumentError("trees must contain at least one PhyloTree"))
+
+    kw = Dict{Symbol,Any}(kwargs)
+    rate_mode = get(kw, :rate_mode, :backward)
+    prior = get(kw, :prior, nothing)
+    likelihood = get(kw, :likelihood, :PL2)
+    use_autodiff = get(kw, :use_autodiff, true)
+
+    fits = Vector{PhylandFit}(undef, B)
+    laplaces = compute_rubin ? Vector{Any}(undef, B) : nothing
+
+    function _run_tree(b::Int)
+        fit_b = phylandml(trees[b]; kwargs...)
+        fits[b] = fit_b
+        if compute_rubin
+            laplaces[b] = laplace_confint_phylandml(
+                fit_b;
+                prior = prior,
+                rate_mode = rate_mode,
+                likelihood = likelihood,
+                step_size_res = step_size_res,
+                level = level,
+                use_autodiff = use_autodiff
+            )
+        end
+        return nothing
+    end
+
+    if parallel && Threads.nthreads() > 1 && B > 1
+        Threads.@threads for b in 1:B
+            _run_tree(b)
+        end
+    else
+        for b in 1:B
+            _run_tree(b)
+        end
+    end
+
     keys_sorted = sort!(collect(keys(fits[1].coef)))
     rows = NamedTuple[]
     for k in keys_sorted
         vals = [f.coef[k] for f in fits]
-        push!(rows, (parameter = k, mean = mean(vals), q025 = quantile(vals, 0.025), q975 = quantile(vals, 0.975)))
+        push!(rows, (
+            parameter = k,
+            mean = mean(vals),
+            median = median(vals),
+            q025 = quantile(vals, 0.025),
+            q975 = quantile(vals, 0.975)
+        ))
     end
-    return (ci = DataFrame(rows), fits = fits)
+
+    rj = _phyland_ensemble_root_and_jumps(fits)
+    rubin_tbl = compute_rubin ? _phyland_rubin_pool(fits, laplaces, rate_mode, level).summary : nothing
+
+    return (
+        ci = DataFrame(rows),
+        fits = fits,
+        demes = rj.demes,
+        root_probs = rj.root_probs,
+        mean_jumps = rj.mean_jumps,
+        jumps_q025 = rj.jumps_q025,
+        jumps_q975 = rj.jumps_q975,
+        rubin = rubin_tbl
+    )
 end
 
 """Alias for [`phylandml`](@ref), maximum-likelihood island-model inference."""

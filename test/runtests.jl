@@ -227,6 +227,89 @@ include("coalescent_symbolics.jl")
         @test lci.method in (:forwarddiff, :forwarddiff_fd)
         @test all(isfinite, lci.table.ci_lower) && all(isfinite, lci.table.ci_upper)
         @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(lci.table))
+
+        # Multi-threaded phylogenetic tree-ensemble pooling (boot_phylandml & ensemble_island_coalescent)
+        function _scale_tree_branches(tr::PhyloTree, scale::Float64)
+            PhyloTree(
+                copy(tr.edge),
+                tr.edge_length .* scale,
+                copy(tr.tip_label),
+                copy(tr.tip_state),
+                copy(tr.node_state),
+                tr.node_time .* scale,
+                tr.nnode,
+                tr.true_jumps_12,
+                tr.true_jumps_21,
+                tr.true_jump_times_12 .* scale,
+                tr.true_jump_times_21 .* scale
+            )
+        end
+        trees_ens = PhyloTree[
+            _scale_tree_branches(t2, 0.9),
+            _scale_tree_branches(t2, 1.0),
+            _scale_tree_branches(t2, 1.15)
+        ]
+
+        boot_par = boot_phylandml(
+            trees_ens;
+            parallel = true,
+            compute_rubin = true,
+            likelihood = :PL2,
+            rate_mode = :forward,
+            prior = prior_map,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        @test length(boot_par.fits) == 3
+        @test boot_par.demes == ["Y1", "Y2"]
+        @test nrow(boot_par.ci) == 4
+        @test all(k -> haskey(boot_par.root_probs, k), boot_par.demes)
+        @test isapprox(sum(values(boot_par.root_probs)), 1.0; atol=1e-9)
+        @test all(v -> 0.0 <= v <= 1.0, values(boot_par.root_probs))
+        @test size(boot_par.mean_jumps) == (2, 2)
+        @test all(boot_par.jumps_q025 .<= boot_par.jumps_q975 .+ 1e-12)
+        @test all(x -> x >= 0.0 && isfinite(x), boot_par.mean_jumps)
+        @test boot_par.rubin !== nothing
+        @test nrow(boot_par.rubin) == 4
+
+        ens_par = ensemble_island_coalescent(
+            trees_ens;
+            parallel = true,
+            compute_laplace = true,
+            rate_mode = :forward,
+            prior = prior_map,
+            likelihood = :PL2,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        ens_ser = ensemble_island_coalescent(
+            trees_ens;
+            parallel = false,
+            compute_laplace = true,
+            rate_mode = :forward,
+            prior = prior_map,
+            likelihood = :PL2,
+            optimizer = :lbfgs,
+            maxiters = 80
+        )
+        @test ens_par isa IslandEnsembleFit
+        @test ens_par.n_trees == 3
+        @test nrow(ens_par.summary) == 4
+        @test all(isfinite, ens_par.summary.estimate)
+        @test all(isfinite, ens_par.summary.ci_lower) && all(isfinite, ens_par.summary.ci_upper)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_par.summary))
+        @test all(f -> 0.0 <= f <= 1.0, ens_par.f_tree_var)
+        @test any(f -> f > 0.0, ens_par.f_tree_var)
+        @test isapprox(sum(values(ens_par.root_probs)), 1.0; atol=1e-9)
+        @test all(v -> 0.0 <= v <= 1.0, values(ens_par.root_probs))
+        @test size(ens_par.mean_jumps) == (2, 2)
+        @test all(isapprox.(ens_par.rubin_var_total, ens_par.rubin_var_within .+ (1.0 + 1.0 / 3.0) .* ens_par.rubin_var_between; rtol=1e-12, atol=1e-12))
+        @test isapprox(ens_par.rubin_log_mean, ens_ser.rubin_log_mean; atol=1e-10, rtol=1e-10)
+        @test isapprox(ens_par.rubin_var_total, ens_ser.rubin_var_total; atol=1e-10, rtol=1e-10)
+        @test isapprox(ens_par.mean_jumps, ens_ser.mean_jumps; atol=1e-10, rtol=1e-10)
+        for d in ens_par.demes
+            @test isapprox(ens_par.root_probs[d], ens_ser.root_probs[d]; atol=1e-10)
+        end
     end
 
     @testset "6. Reference Data Verification" begin

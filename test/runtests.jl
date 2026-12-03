@@ -7,6 +7,7 @@ using SciMLBase
 using StableRNGs
 using DataFrames
 using CSV
+using LinearAlgebra
 
 include("documentation.jl")
 include("generic_framework.jl")
@@ -163,6 +164,69 @@ include("coalescent_symbolics.jl")
         y1_nodes = [u for u in (bdt_isl_ace.n + 1):(bdt_isl_ace.n + bdt_isl_ace.Nnode) if bdt_isl_ace.lstates[1, u] > 0.9]
         @test !isempty(y1_nodes)
         @test all(u -> bdt_isl_ace.acestates[1, u] > 0.9, y1_nodes)
+
+        # Forward-rate vs backward-rate exact equivalence in gen_island_model
+        dm_back = gen_island_model(["Y1", "Y2"]; rate_mode=:backward)
+        dm_fwd  = gen_island_model(["Y1", "Y2"]; rate_mode=:forward)
+        ne1_v, ne2_v = 3.5, 14.0
+        f12_v, f21_v = 0.25, 0.08
+        # Backward rate l -> k equals forward rate k -> l times Ne_k / Ne_l
+        mu21_v = f12_v * ne1_v / ne2_v
+        mu12_v = f21_v * ne2_v / ne1_v
+        th_fwd  = Dict("Ne1" => ne1_v, "Ne2" => ne2_v, "f12" => f12_v, "f21" => f21_v)
+        th_back = Dict("Ne1" => ne1_v, "Ne2" => ne2_v, "mu21" => mu21_v, "mu12" => mu12_v)
+        tfgy_fwd  = dm_fwd(th_fwd, nothing, -10.0, bdt2.maxSampleTime; res=10)
+        tfgy_back = dm_back(th_back, nothing, -10.0, bdt2.maxSampleTime; res=10)
+        @test maximum(abs.(tfgy_fwd.Gs[1] .- tfgy_back.Gs[1])) < 1e-10
+        ll_fwd_eq  = colik_pik_fgy(bdt2, tfgy_fwd; likelihood=:PL2)
+        ll_back_eq = colik_pik_fgy(bdt2, tfgy_back; likelihood=:PL2)
+        @test abs(ll_fwd_eq - ll_back_eq) < 1e-12
+
+        # Padé(6,6) generic matrix exponential accuracy vs LinearAlgebra.exp
+        A_test = [-1.8 0.6 0.4; 0.9 -1.1 0.5; 0.9 0.5 -0.9]
+        @test maximum(abs.(Phylodynamics._mat_exp_generic(BigFloat.(A_test)) .- exp(A_test))) < 1e-13
+
+        # ForwardDiff gradient of colik_pik_fgy vs central finite differences (< 1e-5)
+        x_grad = [log(2.5), log(8.0), log(0.15), log(0.07)]
+        for lik in (:PL2, :PL1, :QL)
+            f_ll = function (x)
+                th = Dict("Ne1" => exp(x[1]), "Ne2" => exp(x[2]), "f12" => exp(x[3]), "f21" => exp(x[4]))
+                tfgy = dm_fwd(th, nothing, -10.0, bdt2.maxSampleTime; res=10)
+                return colik_pik_fgy(bdt2, tfgy; likelihood=lik, step_size_res=10)
+            end
+            g_ad = Phylodynamics.ForwardDiff.gradient(f_ll, x_grad)
+            h_fd = 1e-5
+            g_fd = [begin
+                xp = copy(x_grad); xm = copy(x_grad)
+                xp[i] += h_fd; xm[i] -= h_fd
+                (f_ll(xp) - f_ll(xm)) / (2 * h_fd)
+            end for i in 1:length(x_grad)]
+            @test all(isfinite, g_ad)
+            @test maximum(abs.(g_ad .- g_fd)) < 1e-5
+        end
+
+        # Forward-rate MAP + hierarchical LBFGS + Laplace/Hessian CIs
+        # Verify MAP prior prevents Ne/rate boundary blow-up even on sparse-migration Model 1 tree
+        prior_map = (log_ne_mean = 1.0, log_ne_sd = 2.0, log_rate_mean = -2.3, log_rate_sd = 1.25)
+        fit_map = phylandml(
+            t1;
+            likelihood = :PL2,
+            rate_mode = :forward,
+            prior = prior_map,
+            optimizer = :lbfgs,
+            hierarchical_init = true,
+            use_autodiff = true,
+            maxiters = 100
+        )
+        @test isfinite(fit_map.loglik)
+        @test all(k -> 1e-3 < fit_map.coef[k] < 1e3, fit_map.demes)
+        @test all(x -> -10.0 < x < 6.0, fit_map.logcoef[(length(fit_map.demes) + 1):end])
+
+        lci = laplace_confint_phylandml(fit_map; prior = prior_map, rate_mode = :forward, likelihood = :PL2)
+        @test nrow(lci.table) == length(fit_map.logcoef)
+        @test lci.method in (:forwarddiff, :forwarddiff_fd)
+        @test all(isfinite, lci.table.ci_lower) && all(isfinite, lci.table.ci_upper)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(lci.table))
     end
 
     @testset "6. Reference Data Verification" begin

@@ -148,6 +148,21 @@ include("coalescent_symbolics.jl")
         fit_pl = island_coalescent_ml(t2; maxiters=80, likelihood=:QL)
         @test isfinite(fit_pl.loglik)
         @test nrow(fit_pl.ace) == bdt2.n + bdt2.Nnode
+
+        # Regression test: PL2 & PL1 coalescent non-occurrence conditioning match under strong Ne contrast,
+        # and diagonal-F island ace preserves identical daughter priors at coalescent nodes without Ne reweighting.
+        dm_isl = gen_island_model(["Y1", "Y2"])
+        th_contrast = Dict("Ne1" => 0.5, "Ne2" => 50.0, "mu12" => 0.1, "mu21" => 0.05)
+        ll_isl_pl2 = colik(bdt2, th_contrast, dm_isl; t0=-10.0, res=10, likelihood=:PL2, step_size_res=10)
+        ll_isl_pl1 = colik(bdt2, th_contrast, dm_isl; t0=-10.0, res=10, likelihood=:PL1, step_size_res=10)
+        @test isfinite(ll_isl_pl2) && isfinite(ll_isl_pl1)
+        @test abs(ll_isl_pl2 - ll_isl_pl1) < 1e-2
+        bdt_isl_ace = ace(bdt2, th_contrast, dm_isl; t0=-10.0, res=20, likelihood=:PL2)
+        @test all(isapprox.(sum(bdt_isl_ace.acestates; dims=1), 1.0; atol=1e-6))
+        @test all(x -> -1e-9 <= x <= 1.0 + 1e-9, bdt_isl_ace.acestates)
+        y1_nodes = [u for u in (bdt_isl_ace.n + 1):(bdt_isl_ace.n + bdt_isl_ace.Nnode) if bdt_isl_ace.lstates[1, u] > 0.9]
+        @test !isempty(y1_nodes)
+        @test all(u -> bdt_isl_ace.acestates[1, u] > 0.9, y1_nodes)
     end
 
     @testset "6. Reference Data Verification" begin

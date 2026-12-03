@@ -273,7 +273,16 @@ function solvePikL0(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     dt_grid = hres > 1 ? abs(tfgy.times[2] - tfgy.times[1]) : (h1 - h0)
-    nsteps = max(2, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
+    # Also ensure substep resolves the fastest coalescent hazard across extant lineages
+    idx0 = _fgy_index_at_height(0.5 * (h0 + h1), hres, treeT)
+    max_coal = 0.0
+    @inbounds for k in 1:m
+        yk = max(tfgy.Ys[idx0][k], min_y)
+        r_k = 2.0 * tfgy.Fs[idx0][k, k] / (yk * yk)
+        r_k > max_coal && (max_coal = r_k)
+    end
+    nsteps_coal = clamp(ceil(Int, (h1 - h0) * max_coal * nextant * 2.0), 2, 200)
+    nsteps = max(2, nsteps_coal, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
     dh = (h1 - h0) / nsteps
 
     Pik = copy(pik0)
@@ -288,12 +297,6 @@ function solvePikL0(
         F = tfgy.Fs[idx]
         G = tfgy.Gs[idx]
         Y = tfgy.Ys[idx]
-        @inbounds for k in 1:m
-            A[k] = 0.0
-            for z in 1:nextant
-                A[k] += Pik[k, z]
-            end
-        end
         @inbounds for l in 1:m
             Yl = max(Y[l], min_y)
             for k in 1:m
@@ -308,22 +311,41 @@ function solvePikL0(
             R[k, k] = -s
         end
 
-        mul!(dPik, R, Pik)
+        # Exact matrix exponential migration + exponential coalescent non-occurrence conditioning (unconditionally stable)
+        P_half = exp((0.5 * dh) .* R)
+        mul!(dPik, P_half, Pik)
+        @inbounds for k in 1:m
+            A[k] = 0.0
+            for z in 1:nextant
+                A[k] += dPik[k, z]
+            end
+        end
         dL = 0.0
         @inbounds for z in 1:nextant
+            sc = 0.0
             for k in 1:m
                 Yk = max(Y[k], min_y)
-                pkz_Yk = Pik[k, z] / Yk
+                ckz = 0.0
                 for l in 1:m
                     Yl = max(Y[l], min_y)
-                    amp_Yl = clamp(max(0.0, A[l] - Pik[l, z]) / Yl, 0.0, 1e6)
-                    term = pkz_Yk * F[k, l] * amp_Yl
-                    dPik[k, z] -= term
-                    dL += term * 0.5
+                    phi_sym = (F[k, l] + F[l, k]) / (Yk * Yl)
+                    rem_l = max(0.0, A[l] - dPik[l, z])
+                    ckz += phi_sym * rem_l
+                end
+                dL += 0.5 * dPik[k, z] * ckz
+                v = dPik[k, z] * exp(-dh * ckz)
+                dPik[k, z] = v
+                sc += v
+            end
+            if sc > 0.0
+                inv_sc = 1.0 / sc
+                for k in 1:m
+                    dPik[k, z] *= inv_sc
                 end
             end
         end
-        Pik .= max.(0.0, Pik .+ dh .* dPik)
+        mul!(Pik, P_half, dPik)
+        Pik .= max.(0.0, Pik)
         L += dh * dL
     end
     return (pik = Pik, L = L)
@@ -350,7 +372,16 @@ function solvePikL1(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     dt_grid = hres > 1 ? abs(tfgy.times[2] - tfgy.times[1]) : (h1 - h0)
-    nsteps = max(2, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
+    # Also ensure substep resolves the fastest coalescent hazard across extant lineages
+    idx0 = _fgy_index_at_height(0.5 * (h0 + h1), hres, treeT)
+    max_coal = 0.0
+    @inbounds for k in 1:m
+        yk = max(tfgy.Ys[idx0][k], min_y)
+        r_k = 2.0 * tfgy.Fs[idx0][k, k] / (yk * yk)
+        r_k > max_coal && (max_coal = r_k)
+    end
+    nsteps_coal = clamp(ceil(Int, (h1 - h0) * max_coal * nextant * 2.0), 2, 200)
+    nsteps = max(2, nsteps_coal, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
     dh = (h1 - h0) / nsteps
 
     Pik = copy(pik0)
@@ -415,9 +446,8 @@ function solvePikL1(
             R[k, k] = -s
         end
 
-        # Exact matrix exponential update exp(R * dh) * nPik (unconditionally stable & probability-conserving)
-        P_step = exp(dh .* R)
-        # Midpoint state for hazard integration
+        # Strang splitting: half-step migration -> coalescent hazard & non-occurrence conditioning -> half-step migration
+        # Unconditionally positive, probability-conserving, and consistent with Volz (2012) / Mueller et al. (2018) Eq. 2.
         P_half = exp((0.5 * dh) .* R)
         mul!(dPik, P_half, nPik)
 
@@ -432,16 +462,29 @@ function solvePikL1(
         @inbounds for z in 1:nextant
             s_col = sum(view(Pik, :, z))
             s_col <= 0.0 && continue
+            sc_new = 0.0
             for k in 1:m
+                ckz = 0.0
                 for l in 1:m
                     phi_sym = phi[k, l] + phi[l, k]
                     rem_l = max(0.0, nA[l] - dPik[l, z])
-                    dL += 0.5 * dPik[k, z] * phi_sym * rem_l
+                    ckz += phi_sym * rem_l
+                end
+                dL += 0.5 * dPik[k, z] * ckz
+                # Coalescent non-occurrence conditioning: lineage survival weights state k by exp(-dh * c_{k,z})
+                v = dPik[k, z] * exp(-dh * ckz)
+                dPik[k, z] = v
+                sc_new += v
+            end
+            if sc_new > 0.0
+                inv_sc = 1.0 / sc_new
+                for k in 1:m
+                    dPik[k, z] *= inv_sc
                 end
             end
         end
 
-        mul!(Pik, P_step, nPik)
+        mul!(Pik, P_half, dPik)
         Pik .= max.(0.0, Pik)
         L += dh * dL
     end
@@ -474,7 +517,16 @@ function solveQAL(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     dt_grid = hres > 1 ? abs(tfgy.times[2] - tfgy.times[1]) : (h1 - h0)
-    nsteps = max(2, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
+    # Also ensure substep resolves the fastest coalescent hazard across extant lineages
+    idx0 = _fgy_index_at_height(0.5 * (h0 + h1), hres, treeT)
+    max_coal = 0.0
+    @inbounds for k in 1:m
+        yk = max(tfgy.Ys[idx0][k], min_y)
+        r_k = 2.0 * tfgy.Fs[idx0][k, k] / (yk * yk)
+        r_k > max_coal && (max_coal = r_k)
+    end
+    nsteps_coal = clamp(ceil(Int, (h1 - h0) * max_coal * Atotal * 2.0), 2, 200)
+    nsteps = max(2, nsteps_coal, ceil(Int, (h1 - h0) / min(dt_grid / max(1.0, Float64(step_size_res)), (h1 - h0) / max(1.0, Float64(step_size_res)))))
     dh = (h1 - h0) / nsteps
 
     dQ = zeros(Float64, m, m)
@@ -541,9 +593,9 @@ function solveQfwd0(
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     t0 = treeT - h1
     t1 = treeT - h0
-    nsteps = 100
+    nsteps = max(10, min(100, ceil(Int, (t1 - t0) * 5.0)))
     dt = (t1 - t0) / nsteps
-    dQ = zeros(Float64, m, m)
+    R_fwd = zeros(Float64, m, m)
 
     for step in 1:nsteps
         t_mid = t0 + (step - 0.5) * dt
@@ -553,25 +605,21 @@ function solveQfwd0(
         G = tfgy.Gs[idx]
         Y = tfgy.Ys[idx]
         death = tfgy.deaths[idx]
-        fill!(dQ, 0.0)
-        @inbounds for z in 1:m
+        fill!(R_fwd, 0.0)
+        @inbounds for l in 1:m
+            Yl = max(Y[l], min_y)
+            out_sum = death[l] / Yl
             for k in 1:m
-                for l in 1:m
-                    if k != l
-                        if Q[l, z] > 0.0
-                            dQ[k, z] += (0.5 * F[l, k] + G[l, k]) * Q[l, z] / max(Q[l, z], Y[l], min_y)
-                        end
-                        if Q[k, z] > 0.0
-                            dQ[k, z] -= (0.5 * F[k, l] + G[k, l]) * Q[k, z] / max(Q[k, z], Y[k], min_y)
-                        end
-                    end
-                end
-                if Q[k, z] > 0.0
-                    dQ[k, z] -= Q[k, z] * death[k] / max(Q[k, z], Y[k], min_y)
+                if k != l
+                    r_lk = (0.5 * F[l, k] + G[l, k]) / Yl
+                    R_fwd[k, l] = r_lk
+                    out_sum += r_lk
                 end
             end
+            R_fwd[l, l] = -out_sum
         end
-        Q .= max.(0.0, Q .+ dt .* dQ)
+        Q = exp(dt .* R_fwd) * Q
+        Q .= max.(0.0, Q)
     end
     for z in 1:m
         cs = sum(view(Q, :, z))
@@ -903,15 +951,38 @@ function ace(
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
 
+    # Row-normalized recipient distribution P(recipient = l | source = k) = F[k, l] / sum_j F[k, j].
+    # For diagonal island models (F[k, l] = 0 for k != l), this reduces cleanly to the identity matrix
+    # instead of reweighting daughters by Ne_k.
+    function _daughter_transmission_prior(F_mat::AbstractMatrix{Float64}, p_parent::AbstractVector{Float64})
+        x_rec = zeros(Float64, m)
+        for k in 1:m
+            pk = p_parent[k]
+            pk <= 0.0 && continue
+            row_sum = 0.0
+            for l in 1:m
+                row_sum += F_mat[k, l]
+            end
+            if row_sum > 0.0
+                inv_rs = pk / row_sum
+                for l in 1:m
+                    x_rec[l] += F_mat[k, l] * inv_rs
+                end
+            else
+                x_rec[k] += pk
+            end
+        end
+        sx = sum(x_rec)
+        x_rec = sx > 0.0 ? (x_rec ./ sx) : copy(p_parent)
+        return 0.5 .* (x_rec .+ p_parent)
+    end
+
     lstates = bdt.lstates
     acestates = fill(NaN, size(lstates))
     root = bdt.n + 1
     acestates[:, root] .= lstates[:, root]
     fgy_root = get_fgy(maximum(bdt.heights))
-    x = transpose(fgy_root.F) * acestates[:, root]
-    sx = sum(x)
-    x = sx > 0.0 ? (x ./ sx) : fill(1.0 / m, m)
-    x = 0.5 .* (x .+ acestates[:, root])
+    x = _daughter_transmission_prior(fgy_root.F, acestates[:, root])
     for d_idx in 1:2
         c = bdt.daughters[root, d_idx]
         if c > 0
@@ -941,10 +1012,7 @@ function ace(
             end
             v0 = bdt.daughters[u, 1]
             v1 = bdt.daughters[u, 2]
-            xd = transpose(fgy.F) * acestates[:, u]
-            sxd = sum(xd)
-            xd = sxd > 0.0 ? (xd ./ sxd) : copy(acestates[:, u])
-            xd = 0.5 .* (xd .+ acestates[:, u])
+            xd = _daughter_transmission_prior(fgy.F, acestates[:, u])
             v0 > 0 && (acestates[:, v0] .= xd)
             v1 > 0 && (acestates[:, v1] .= xd)
         end

@@ -110,6 +110,7 @@ mutable struct DatedTree
     lnS::Vector{Float64}
     lnr::Vector{Float64}
     ih::Vector{Float64}
+    edge_joints::Vector{Matrix{Float64}}
 end
 
 function Base.show(io::IO, bdt::DatedTree)
@@ -197,7 +198,8 @@ function DatedTree(
         bt, n, m, Nnode, demes, sts, ssts, max_st,
         heights, parentheight, max_h, daughters, parent,
         lstates, mstates, ustates, acestates, coalescentRates,
-        zeros(Float64, 0, m), Float64[], Float64[], Float64[]
+        zeros(Float64, 0, m), Float64[], Float64[], Float64[],
+        Matrix{Float64}[]
     )
 end
 
@@ -324,11 +326,15 @@ function solvePikL0(
     h1::Float64,
     pik0::AbstractMatrix{TP},
     step_size_res::Real = 10;
-    min_y::Float64 = 1.0
+    min_y::Float64 = 1.0,
+    record_kernels::Bool = false
 ) where {TF<:Real, TP<:Real}
     T = promote_type(TF, TP, Float64)
     m, nextant = size(pik0)
     if h1 <= h0 || nextant == 0
+        if record_kernels
+            return (pik = Matrix{T}(pik0), L = zero(T), B = [Matrix{Float64}(I, m, m) for _ in 1:nextant])
+        end
         return (pik = Matrix{T}(pik0), L = zero(T))
     end
     hres = length(tfgy.times)
@@ -353,6 +359,11 @@ function solvePikL0(
     L = zero(T)
     z_T = zero(T)
     min_y_T = T(min_y)
+    rec_k = (record_kernels && T === Float64)
+    B_mats = rec_k ? [Matrix{Float64}(I, m, m) for _ in 1:nextant] : Matrix{Float64}[]
+    surv_vec = rec_k ? zeros(Float64, m) : Float64[]
+    tmp_B1 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+    tmp_B2 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
 
     for step in 1:nsteps
         h_mid = h0 + (step - 0.5) * dh
@@ -396,7 +407,9 @@ function solvePikL0(
                     ckz += phi_sym * rem_l
                 end
                 dL += 0.5 * dPik[k, z] * ckz
-                v = dPik[k, z] * exp(-dh * ckz)
+                sw = exp(-dh * ckz)
+                rec_k && (surv_vec[k] = Float64(sw))
+                v = dPik[k, z] * sw
                 dPik[k, z] = v
                 sc += v
             end
@@ -406,12 +419,28 @@ function solvePikL0(
                     dPik[k, z] *= inv_sc
                 end
             end
+            if rec_k
+                mul!(tmp_B1, P_half, B_mats[z])
+                for j in 1:m, k in 1:m
+                    tmp_B1[k, j] *= surv_vec[k]
+                end
+                mul!(tmp_B2, P_half, tmp_B1)
+                mx = maximum(tmp_B2)
+                if mx > 0.0
+                    inv_mx = 1.0 / mx
+                    for j in 1:m, k in 1:m
+                        B_mats[z][k, j] = max(0.0, tmp_B2[k, j] * inv_mx)
+                    end
+                else
+                    B_mats[z] .= max.(0.0, tmp_B2)
+                end
+            end
         end
         mul!(Pik, P_half, dPik)
         Pik .= max.(Pik, z_T)
         L += dh * dL
     end
-    return (pik = Pik, L = L)
+    return record_kernels ? (pik = Pik, L = L, B = B_mats) : (pik = Pik, L = L)
 end
 
 """
@@ -426,11 +455,15 @@ function solvePikL1(
     h1::Float64,
     pik0::AbstractMatrix{TP},
     step_size_res::Real = 10;
-    min_y::Float64 = 1e-6
+    min_y::Float64 = 1e-6,
+    record_kernels::Bool = false
 ) where {TF<:Real, TP<:Real}
     T = promote_type(TF, TP, Float64)
     m, nextant = size(pik0)
     if h1 <= h0 || nextant == 0
+        if record_kernels
+            return (pik = Matrix{T}(pik0), L = zero(T), B = [Matrix{Float64}(I, m, m) for _ in 1:nextant])
+        end
         return (pik = Matrix{T}(pik0), L = zero(T))
     end
     hres = length(tfgy.times)
@@ -459,6 +492,11 @@ function solvePikL1(
     z_T = zero(T)
     one_T = one(T)
     min_y_T = T(min_y)
+    rec_k = (record_kernels && T === Float64)
+    B_mats = rec_k ? [Matrix{Float64}(I, m, m) for _ in 1:nextant] : Matrix{Float64}[]
+    surv_vec = rec_k ? zeros(Float64, m) : Float64[]
+    tmp_B1 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+    tmp_B2 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
 
     for step in 1:nsteps
         h_mid = h0 + (step - 0.5) * dh
@@ -539,7 +577,9 @@ function solvePikL1(
                 end
                 dL += 0.5 * dPik[k, z] * ckz
                 # Coalescent non-occurrence conditioning: lineage survival weights state k by exp(-dh * c_{k,z})
-                v = dPik[k, z] * exp(-dh * ckz)
+                sw = exp(-dh * ckz)
+                rec_k && (surv_vec[k] = Float64(sw))
+                v = dPik[k, z] * sw
                 dPik[k, z] = v
                 sc_new += v
             end
@@ -549,13 +589,29 @@ function solvePikL1(
                     dPik[k, z] *= inv_sc
                 end
             end
+            if rec_k
+                mul!(tmp_B1, P_half, B_mats[z])
+                for j in 1:m, k in 1:m
+                    tmp_B1[k, j] *= surv_vec[k]
+                end
+                mul!(tmp_B2, P_half, tmp_B1)
+                mx = maximum(tmp_B2)
+                if mx > 0.0
+                    inv_mx = 1.0 / mx
+                    for j in 1:m, k in 1:m
+                        B_mats[z][k, j] = max(0.0, tmp_B2[k, j] * inv_mx)
+                    end
+                else
+                    B_mats[z] .= max.(0.0, tmp_B2)
+                end
+            end
         end
 
         mul!(Pik, P_half, dPik)
         Pik .= max.(Pik, z_T)
         L += dh * dL
     end
-    return (pik = Pik, L = L)
+    return record_kernels ? (pik = Pik, L = L, B = B_mats) : (pik = Pik, L = L)
 end
 
 """
@@ -735,6 +791,9 @@ function _colik_pik_fgy_typed(
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
     finiteSizeCorrection::Bool = false,
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6,
     eventTimes::Union{Nothing,Vector{Float64}} = nothing,
     extantAtEvent_list::Union{Nothing,Vector{Vector{Int}}} = nothing,
     nodesAtHeight::Union{Nothing,Vector{Vector{Int}}} = nothing
@@ -794,6 +853,11 @@ function _colik_pik_fgy_typed(
                     mstates[:, u] .= col ./ s
                 end
             end
+        elseif likelihood === :MASCOT
+            pik0 = Matrix{T}(view(mstates, :, extantLines))
+            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y)
+            mstates[:, extantLines] .= pikl.pik
+            L += pikl.L
         else
             pik0 = hcat(view(mstates, :, extantLines), zeros(T, bdt_in.m))
             pikl = likelihood === :PL2 ?
@@ -814,19 +878,23 @@ function _colik_pik_fgy_typed(
 
         newNodes = [u for u in nah[ih + 1] if u > bdt_in.n]
         A = vec(sum(view(mstates, :, extantLines); dims=2))
-        YmA = sum(fgy.Y) - length(extantLines)
-        if YmA < z_T
-            if (length(extantLines) / bdt_in.n) > forgiveAgtY
-                L = T(Inf)
-            else
-                L += L * abs(YmA) * AgtY_penalty
+        if likelihood !== :MASCOT
+            YmA = sum(fgy.Y) - length(extantLines)
+            if YmA < z_T
+                if (length(extantLines) / bdt_in.n) > forgiveAgtY
+                    L = T(Inf)
+                else
+                    L += L * abs(YmA) * AgtY_penalty
+                end
             end
         end
 
         for alpha in _new_nodes_order(newNodes, extantLines, bdt_in)
             u = bdt_in.daughters[alpha, 1]
             v = bdt_in.daughters[alpha, 2]
-            pa, corate = update_alpha0(view(mstates, :, u), view(mstates, :, v), fgy.F, fgy.Y, A)
+            pa, corate = likelihood === :MASCOT ?
+                _update_alpha_mascot(view(mstates, :, u), view(mstates, :, v), fgy.F, fgy.Y; min_y=min_y) :
+                update_alpha0(view(mstates, :, u), view(mstates, :, v), fgy.F, fgy.Y, A)
             if isnan(L)
                 L = T(Inf)
             end
@@ -841,6 +909,9 @@ function _colik_pik_fgy_typed(
             end
             if finiteSizeCorrection
                 rco_finite_size_correction2!(alpha, pa, A, extantLines, mstates)
+            end
+            if likelihood === :MASCOT
+                L = z_T
             end
         end
 
@@ -857,8 +928,8 @@ end
 
 Compute the structured coalescent log-likelihood given a `DatedTree` and a `TFGY` demographic history
 (ported from `phydynR/R/colik.pik0.R` and `colikModular.R`).
-Supports `likelihood = :PL2` (default), `:PL1`, and `:QL`, and generic element types `TFGY{T}`
-(including `ForwardDiff.Dual`).
+Supports `likelihood = :PL2` (default), `:PL1`, `:QL`, and `:MASCOT` (exact Müller et al. 2018 Eq. 2
+adaptive ODE), and generic element types `TFGY{T}` (including `ForwardDiff.Dual`).
 """
 function colik_pik_fgy(
     bdt_in::DatedTree,
@@ -870,7 +941,11 @@ function colik_pik_fgy(
     returnTree::Bool = false,
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
-    finiteSizeCorrection::Bool = false
+    finiteSizeCorrection::Bool = false,
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6,
+    record_branch_kernels::Bool = false
 ) where {T<:Real}
     if T !== Float64
         returnTree && throw(ArgumentError("returnTree=true requires TFGY{Float64}, got TFGY{$T}"))
@@ -882,14 +957,22 @@ function colik_pik_fgy(
             AgtY_penalty=AgtY_penalty,
             step_size_res=step_size_res,
             likelihood=likelihood,
-            finiteSizeCorrection=finiteSizeCorrection
+            finiteSizeCorrection=finiteSizeCorrection,
+            rtol=rtol,
+            atol=atol,
+            min_y=min_y
         )
     end
 
     bdt = returnTree ? deepcopy(bdt_in) : bdt_in
     t0 = tfgy.times[end]
+    ntot = bdt.n + bdt.Nnode
+    B_branch = record_branch_kernels ? [Matrix{Float64}(I, bdt.m, bdt.m) for _ in 1:ntot] : Matrix{Float64}[]
     if min(bdt.maxHeight, maxHeight) > (bdt.maxSampleTime - t0) && timeOfOriginBoundaryCondition
-        return returnTree ? (loglik = -Inf, tree = bdt) : -Inf
+        if returnTree
+            return record_branch_kernels ? (loglik = -Inf, tree = bdt, B_branch = B_branch) : (loglik = -Inf, tree = bdt)
+        end
+        return -Inf
     end
 
     hres = length(tfgy.times)
@@ -899,7 +982,6 @@ function colik_pik_fgy(
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
 
-    ntot = bdt.n + bdt.Nnode
     fill!(bdt.lstates, NaN)
     bdt.lstates[:, 1:bdt.n] .= transpose(bdt.sampleStates)
     bdt.mstates .= bdt.lstates
@@ -938,13 +1020,31 @@ function colik_pik_fgy(
                 if s > 0.0
                     bdt.mstates[:, u] .= col ./ s
                 end
+                if record_branch_kernels
+                    Bu = Q * B_branch[u]
+                    mx = maximum(Bu)
+                    B_branch[u] = mx > 0.0 ? max.(0.0, Bu ./ mx) : max.(0.0, Bu)
+                end
             end
+        elseif likelihood === :MASCOT
+            pik0 = Matrix{Float64}(view(bdt.mstates, :, extantLines))
+            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y, record_kernels=record_branch_kernels)
+            bdt.mstates[:, extantLines] .= pikl.pik
+            if record_branch_kernels
+                for j in 1:length(extantLines)
+                    u = extantLines[j]
+                    Bu = pikl.B[j] * B_branch[u]
+                    mx = maximum(Bu)
+                    B_branch[u] = mx > 0.0 ? max.(0.0, Bu ./ mx) : max.(0.0, Bu)
+                end
+            end
+            L += pikl.L
         else
             # PL2 or PL1 (append dummy column of zeros like phydynR's cbind(mstates[,extantLines], 0))
             pik0 = hcat(view(bdt.mstates, :, extantLines), zeros(Float64, bdt.m))
             pikl = likelihood === :PL2 ?
-                solvePikL1(tfgy, h0, h1, pik0, step_size_res) :
-                solvePikL0(tfgy, h0, h1, pik0, step_size_res)
+                solvePikL1(tfgy, h0, h1, pik0, step_size_res; record_kernels=record_branch_kernels) :
+                solvePikL0(tfgy, h0, h1, pik0, step_size_res; record_kernels=record_branch_kernels)
             pik1 = max.(pikl.pik[:, 1:length(extantLines)], 0.0)
             for j in 1:length(extantLines)
                 s = sum(view(pik1, :, j))
@@ -953,6 +1053,12 @@ function colik_pik_fgy(
                 else
                     pik1[:, j] .= 1.0 / bdt.m
                 end
+                if record_branch_kernels
+                    u = extantLines[j]
+                    Bu = pikl.B[j] * B_branch[u]
+                    mx = maximum(Bu)
+                    B_branch[u] = mx > 0.0 ? max.(0.0, Bu ./ mx) : max.(0.0, Bu)
+                end
             end
             bdt.mstates[:, extantLines] .= pik1
             L += pikl.L
@@ -960,19 +1066,23 @@ function colik_pik_fgy(
 
         newNodes = [u for u in nodesAtHeight[ih + 1] if u > bdt.n]
         A = vec(sum(view(bdt.mstates, :, extantLines); dims=2))
-        YmA = sum(fgy.Y) - length(extantLines)
-        if YmA < 0.0
-            if (length(extantLines) / bdt.n) > forgiveAgtY
-                L = Inf
-            else
-                L += L * abs(YmA) * AgtY_penalty
+        if likelihood !== :MASCOT
+            YmA = sum(fgy.Y) - length(extantLines)
+            if YmA < 0.0
+                if (length(extantLines) / bdt.n) > forgiveAgtY
+                    L = Inf
+                else
+                    L += L * abs(YmA) * AgtY_penalty
+                end
             end
         end
 
         for alpha in _new_nodes_order(newNodes, extantLines, bdt)
             u = bdt.daughters[alpha, 1]
             v = bdt.daughters[alpha, 2]
-            pa, corate = update_alpha0(view(bdt.mstates, :, u), view(bdt.mstates, :, v), fgy.F, fgy.Y, A)
+            pa, corate = likelihood === :MASCOT ?
+                _update_alpha_mascot(view(bdt.mstates, :, u), view(bdt.mstates, :, v), fgy.F, fgy.Y; min_y=min_y) :
+                update_alpha0(view(bdt.mstates, :, u), view(bdt.mstates, :, v), fgy.F, fgy.Y, A)
             bdt.coalescentRates[alpha] = corate
             if isnan(L)
                 L = Inf
@@ -986,14 +1096,23 @@ function colik_pik_fgy(
             push!(bdt.ih, h1)
 
             if corate <= 0.0 || !isfinite(corate) || !isfinite(L)
-                return returnTree ? (loglik = -Inf, tree = bdt) : -Inf
+                if returnTree
+                    return record_branch_kernels ? (loglik = -Inf, tree = bdt, B_branch = B_branch) : (loglik = -Inf, tree = bdt)
+                end
+                return -Inf
             end
             loglik += log(corate) - L
             if !isfinite(loglik)
-                return returnTree ? (loglik = -Inf, tree = bdt) : -Inf
+                if returnTree
+                    return record_branch_kernels ? (loglik = -Inf, tree = bdt, B_branch = B_branch) : (loglik = -Inf, tree = bdt)
+                end
+                return -Inf
             end
             if finiteSizeCorrection
                 rco_finite_size_correction2!(alpha, pa, A, extantLines, bdt.mstates)
+            end
+            if likelihood === :MASCOT
+                L = 0.0
             end
         end
 
@@ -1006,7 +1125,10 @@ function colik_pik_fgy(
         bdt.A = reduce(vcat, [transpose(a) for a in A_trace])
     end
 
-    return returnTree ? (loglik = loglik, tree = bdt) : loglik
+    if returnTree
+        return record_branch_kernels ? (loglik = loglik, tree = bdt, B_branch = B_branch) : (loglik = loglik, tree = bdt)
+    end
+    return loglik
 end
 
 """
@@ -1099,7 +1221,10 @@ function colik(
     returnTree::Bool = false,
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
-    finiteSizeCorrection::Bool = false
+    finiteSizeCorrection::Bool = false,
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6
 )
     tfgy = dm(theta, x0, Float64(t0), bdt.maxSampleTime; res=res)
     return colik_pik_fgy(
@@ -1111,7 +1236,10 @@ function colik(
         returnTree=returnTree,
         step_size_res=step_size_res,
         likelihood=likelihood,
-        finiteSizeCorrection=finiteSizeCorrection
+        finiteSizeCorrection=finiteSizeCorrection,
+        rtol=rtol,
+        atol=atol,
+        min_y=min_y
     )
 end
 
@@ -1119,28 +1247,35 @@ end
 const colik_pik = colik
 
 """
-    ace(bdt::DatedTree, theta::AbstractDict, dm::Function; x0=nothing, t0=0.0, res=1000, likelihood=:PL2, kwargs...) -> DatedTree
+    ace(bdt::DatedTree, tfgy::TFGY; conditioned=true, likelihood=:PL2, kwargs...) -> DatedTree
+    ace(bdt::DatedTree, theta::AbstractDict, dm::Function; x0=nothing, t0=0.0, res=1000, conditioned=true, likelihood=:PL2, kwargs...) -> DatedTree
 
 Forward-backward Ancestral Character Estimation (`phydynR::ace`) under a structured
 coalescent demographic model. Populates `bdt.acestates` (`m × (n + Nnode)`) with posterior
-ancestral state probabilities at all nodes.
+ancestral state probabilities at all nodes and `bdt.edge_joints` with exact per-branch
+joint endpoint posteriors `P(X_p = k, X_c = l | data)`.
+
+When `conditioned = true` (default), records coalescent-conditioned backward lineage
+transition kernels `B_{c -> p}` during the bottom-up pass (`:PL2`, `:PL1`, `:MASCOT`, or `:QL`)
+and performs exact Pearl / Felsenstein backward–forward smoothing on the tree. When
+`conditioned = false`, uses the legacy unconditioned `solveQfwd0` top-down pass.
 """
 function ace(
     bdt_in::DatedTree,
-    theta::AbstractDict,
-    dm::Function;
-    x0::Union{Nothing,AbstractDict} = nothing,
-    t0::Real = 0.0,
-    res::Int = 1000,
+    tfgy::TFGY;
     timeOfOriginBoundaryCondition::Bool = true,
     maxHeight::Float64 = Inf,
     forgiveAgtY::Float64 = 1.0,
     AgtY_penalty::Float64 = 1.0,
     step_size_res::Real = 10,
-    likelihood::Symbol = :PL2
+    likelihood::Symbol = :PL2,
+    conditioned::Bool = true,
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6
 )::DatedTree
-    tfgy = dm(theta, x0, Float64(t0), bdt_in.maxSampleTime; res=res)
     m = bdt_in.m
+    ntot = bdt_in.n + bdt_in.Nnode
     res_colik = colik_pik_fgy(
         bdt_in, tfgy;
         timeOfOriginBoundaryCondition=timeOfOriginBoundaryCondition,
@@ -1149,14 +1284,13 @@ function ace(
         AgtY_penalty=AgtY_penalty,
         returnTree=true,
         step_size_res=step_size_res,
-        likelihood=likelihood
+        likelihood=likelihood,
+        rtol=rtol,
+        atol=atol,
+        min_y=min_y,
+        record_branch_kernels=conditioned
     )
     bdt = res_colik.tree
-    eventTimes = sort!(unique(bdt.heights))
-    if isfinite(maxHeight)
-        filter!(h -> h <= maxHeight, eventTimes)
-    end
-    extantAtEvent_list, nodesAtHeight = eventTimes2extant(eventTimes, bdt.heights, bdt.parentheight)
 
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
@@ -1165,9 +1299,175 @@ function ace(
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
 
-    # Row-normalized recipient distribution P(recipient = l | source = k) = F[k, l] / sum_j F[k, j].
-    # For diagonal island models (F[k, l] = 0 for k != l), this reduces cleanly to the identity matrix
-    # instead of reweighting daughters by Ne_k.
+    nedges = size(bdt.tree.edge, 1)
+    edge_joints = [zeros(Float64, m, m) for _ in 1:nedges]
+    child_to_edge = zeros(Int, ntot)
+    for e in 1:nedges
+        child_to_edge[bdt.tree.edge[e, 2]] = e
+    end
+
+    lstates = bdt.lstates
+    acestates = fill(NaN, size(lstates))
+    root = bdt.n + 1
+
+    if conditioned
+        B_branch = res_colik.B_branch
+        p_root = copy(view(lstates, :, root))
+        sr = sum(p_root)
+        if sr > 0.0 && isfinite(sr)
+            p_root .= max.(0.0, p_root) ./ sr
+        else
+            fill!(p_root, 1.0 / m)
+        end
+        acestates[:, root] .= p_root
+
+        stack = Int[root]
+        T_coal = zeros(Float64, m, m)
+        S_mat = zeros(Float64, m, m)
+        while !isempty(stack)
+            p = pop!(stack)
+            pp = view(acestates, :, p)
+            fgy = get_fgy(bdt.heights[p])
+            F = fgy.F
+            Y = fgy.Y
+            is_diag_F = true
+            @inbounds for j in 1:m, i in 1:m
+                if i != j && F[i, j] > 0.0
+                    is_diag_F = false
+                    break
+                end
+            end
+
+            d1 = bdt.daughters[p, 1]
+            d2 = bdt.daughters[p, 2]
+            for d_idx in 1:2
+                c = d_idx == 1 ? d1 : d2
+                c <= 0 && continue
+                sib = d_idx == 1 ? d2 : d1
+
+                if !is_diag_F && sib > 0
+                    pc_top = view(bdt.mstates, :, c)
+                    ps_top = view(bdt.mstates, :, sib)
+                    fill!(T_coal, 0.0)
+                    @inbounds for k in 1:m
+                        Yk = max(Y[k], 1e-6)
+                        sib_rec = 0.0
+                        for l in 1:m
+                            Yl = max(Y[l], 1e-6)
+                            sib_rec += F[k, l] * (ps_top[l] / Yl)
+                        end
+                        w_sum = 0.0
+                        for j in 1:m
+                            Yj = max(Y[j], 1e-6)
+                            wj = (j == k ? (pc_top[k] / Yk) * sib_rec : 0.0) +
+                                 (ps_top[k] / Yk) * F[k, j] * (pc_top[j] / Yj)
+                            wj = max(0.0, wj)
+                            T_coal[j, k] = wj
+                            w_sum += wj
+                        end
+                        if w_sum > 0.0 && isfinite(w_sum)
+                            inv_ws = 1.0 / w_sum
+                            for j in 1:m
+                                T_coal[j, k] *= inv_ws
+                            end
+                        else
+                            T_coal[k, k] = 1.0
+                        end
+                    end
+                end
+
+                B = B_branch[c]
+                mc = view(lstates, :, c)
+                mc_valid = !any(isnan, mc) && sum(mc) > 0.0
+                @inbounds for j in 1:m
+                    denom = 0.0
+                    for l in 1:m
+                        v = mc_valid ? max(0.0, B[j, l] * max(0.0, mc[l])) : max(0.0, B[j, l])
+                        S_mat[j, l] = v
+                        denom += v
+                    end
+                    if denom > 0.0 && isfinite(denom)
+                        inv_d = 1.0 / denom
+                        for l in 1:m
+                            S_mat[j, l] *= inv_d
+                        end
+                    elseif mc_valid
+                        sm = sum(mc)
+                        for l in 1:m
+                            S_mat[j, l] = max(0.0, mc[l]) / sm
+                        end
+                    else
+                        for l in 1:m
+                            S_mat[j, l] = 1.0 / m
+                        end
+                    end
+                end
+
+                joint_pc = zeros(Float64, m, m)
+                if is_diag_F || sib <= 0
+                    @inbounds for k in 1:m
+                        pk = pp[k]
+                        pk <= 0.0 && continue
+                        for l in 1:m
+                            joint_pc[k, l] = pk * S_mat[k, l]
+                        end
+                    end
+                else
+                    @inbounds for k in 1:m
+                        pk = pp[k]
+                        pk <= 0.0 && continue
+                        for l in 1:m
+                            acc = 0.0
+                            for j in 1:m
+                                acc += T_coal[j, k] * S_mat[j, l]
+                            end
+                            joint_pc[k, l] = pk * acc
+                        end
+                    end
+                end
+                sj = sum(joint_pc)
+                if sj > 0.0 && isfinite(sj)
+                    joint_pc ./= sj
+                end
+                e_idx = child_to_edge[c]
+                if e_idx > 0
+                    edge_joints[e_idx] = joint_pc
+                end
+
+                @inbounds for l in 1:m
+                    s_col = 0.0
+                    for k in 1:m
+                        s_col += joint_pc[k, l]
+                    end
+                    acestates[l, c] = max(0.0, s_col)
+                end
+                sc = sum(view(acestates, :, c))
+                if sc > 0.0 && isfinite(sc)
+                    acestates[:, c] ./= sc
+                elseif mc_valid
+                    acestates[:, c] .= mc ./ sum(mc)
+                else
+                    acestates[:, c] .= 1.0 / m
+                end
+
+                if c > bdt.n
+                    push!(stack, c)
+                end
+            end
+        end
+
+        bdt.acestates = acestates
+        bdt.edge_joints = edge_joints
+        return bdt
+    end
+
+    # Legacy unconditioned forward-pass ACE using solveQfwd0
+    eventTimes = sort!(unique(bdt.heights))
+    if isfinite(maxHeight)
+        filter!(h -> h <= maxHeight, eventTimes)
+    end
+    extantAtEvent_list, nodesAtHeight = eventTimes2extant(eventTimes, bdt.heights, bdt.parentheight)
+
     function _daughter_transmission_prior(F_mat::AbstractMatrix{Float64}, p_parent::AbstractVector{Float64})
         x_rec = zeros(Float64, m)
         for k in 1:m
@@ -1191,9 +1491,6 @@ function ace(
         return 0.5 .* (x_rec .+ p_parent)
     end
 
-    lstates = bdt.lstates
-    acestates = fill(NaN, size(lstates))
-    root = bdt.n + 1
     acestates[:, root] .= lstates[:, root]
     fgy_root = get_fgy(maximum(bdt.heights))
     x = _daughter_transmission_prior(fgy_root.F, acestates[:, root])
@@ -1211,7 +1508,7 @@ function ace(
         nodes_h0 = nodesAtHeight[ih - 1]
 
         if h1 > h0 && !isempty(extantLines)
-            QQ = solveQfwd0(tfgy, m, h1, h0)
+            QQ = solveQfwd0(tfgy, m, h1, h0; min_y = (likelihood === :MASCOT ? min_y : 1.0))
             acestates[:, extantLines] .= QQ * view(acestates, :, extantLines)
         end
 
@@ -1232,8 +1529,53 @@ function ace(
         end
     end
 
+    for e in 1:nedges
+        p = bdt.tree.edge[e, 1]
+        c = bdt.tree.edge[e, 2]
+        pp = acestates[:, p]
+        pc = acestates[:, c]
+        if all(!isnan, pp) && all(!isnan, pc)
+            edge_joints[e] = pp * transpose(pc)
+        end
+    end
+
     bdt.acestates = acestates
+    bdt.edge_joints = edge_joints
     return bdt
+end
+
+function ace(
+    bdt_in::DatedTree,
+    theta::AbstractDict,
+    dm::Function;
+    x0::Union{Nothing,AbstractDict} = nothing,
+    t0::Real = 0.0,
+    res::Int = 1000,
+    timeOfOriginBoundaryCondition::Bool = true,
+    maxHeight::Float64 = Inf,
+    forgiveAgtY::Float64 = 1.0,
+    AgtY_penalty::Float64 = 1.0,
+    step_size_res::Real = 10,
+    likelihood::Symbol = :PL2,
+    conditioned::Bool = true,
+    rtol::Float64 = 1e-4,
+    atol::Float64 = 1e-6,
+    min_y::Float64 = 1e-6
+)::DatedTree
+    tfgy = dm(theta, x0, Float64(t0), bdt_in.maxSampleTime; res=res)
+    return ace(
+        bdt_in, tfgy;
+        timeOfOriginBoundaryCondition=timeOfOriginBoundaryCondition,
+        maxHeight=maxHeight,
+        forgiveAgtY=forgiveAgtY,
+        AgtY_penalty=AgtY_penalty,
+        step_size_res=step_size_res,
+        likelihood=likelihood,
+        conditioned=conditioned,
+        rtol=rtol,
+        atol=atol,
+        min_y=min_y
+    )
 end
 
 # ==============================================================================
@@ -1460,6 +1802,69 @@ function _phyland_precompute_events(bdt::DatedTree; maxHeight::Float64 = Inf)
     return (eventTimes = et, extantAtEvent_list = ext_list, nodesAtHeight = nah)
 end
 
+# Fast unified island log-likelihood evaluator supporting ForwardDiff.Dual and exact :MASCOT fast path
+function _phyland_eval_island_ll(
+    bdt::DatedTree,
+    log_par::AbstractVector{T},
+    m::Int,
+    design::Matrix{Int},
+    id_to_pos::Dict{Int,Int},
+    rate_mode::Symbol,
+    dm::Function,
+    t0::Float64,
+    t1::Float64,
+    precomp::NamedTuple;
+    likelihood::Symbol = :PL2,
+    step_size_res::Real = 10
+) where {T<:Real}
+    if likelihood === :MASCOT
+        ne_lo, ne_hi = T(-15.0), T(15.0)
+        r_lo, r_hi = T(-15.0), T(10.0)
+        Ne_vec = [exp(clamp(log_par[k], ne_lo, ne_hi)) for k in 1:m]
+        m_back = zeros(T, m, m)
+        if rate_mode === :backward
+            for k in 1:m, l in 1:m
+                if k != l
+                    id = design[k, l]
+                    if id > 0
+                        m_back[k, l] = exp(clamp(log_par[m + id_to_pos[id]], r_lo, r_hi))
+                    end
+                end
+            end
+        else
+            for a in 1:m, b in 1:m
+                if a != b
+                    id = design[a, b]
+                    if id > 0
+                        fab = exp(clamp(log_par[m + id_to_pos[id]], r_lo, r_hi))
+                        m_back[b, a] = fab * (Ne_vec[a] / Ne_vec[b])
+                    end
+                end
+            end
+        end
+        return mascot_colik(
+            bdt, Ne_vec, m_back;
+            eventTimes = precomp.eventTimes,
+            extantAtEvent_list = precomp.extantAtEvent_list,
+            nodesAtHeight = precomp.nodesAtHeight
+        )
+    end
+    th = _phyland_unpack_theta(log_par, m, design, id_to_pos, rate_mode)
+    tfgy = dm(th, nothing, t0, t1; res=10)
+    return _colik_pik_fgy_typed(
+        bdt, tfgy;
+        timeOfOriginBoundaryCondition=true,
+        maxHeight=Inf,
+        forgiveAgtY=1.0,
+        AgtY_penalty=0.0,
+        step_size_res=step_size_res,
+        likelihood=likelihood,
+        eventTimes=precomp.eventTimes,
+        extantAtEvent_list=precomp.extantAtEvent_list,
+        nodesAtHeight=precomp.nodesAtHeight
+    )
+end
+
 function _phyland_optimize_stage(
     bdt::DatedTree,
     dm::Function,
@@ -1483,19 +1888,9 @@ function _phyland_optimize_stage(
     id_to_pos = Dict(id => i for (i, id) in enumerate(mig_ids))
 
     function neg_lpost(log_par::AbstractVector{T}) where {T<:Real}
-        th = _phyland_unpack_theta(log_par, m, design, id_to_pos, rate_mode)
-        tfgy = dm(th, nothing, t0, t1; res=10)
-        ll = _colik_pik_fgy_typed(
-            bdt, tfgy;
-            timeOfOriginBoundaryCondition=true,
-            maxHeight=Inf,
-            forgiveAgtY=1.0,
-            AgtY_penalty=0.0,
-            step_size_res=step_size_res,
-            likelihood=likelihood,
-            eventTimes=precomp.eventTimes,
-            extantAtEvent_list=precomp.extantAtEvent_list,
-            nodesAtHeight=precomp.nodesAtHeight
+        ll = _phyland_eval_island_ll(
+            bdt, log_par, m, design, id_to_pos, rate_mode, dm, t0, t1, precomp;
+            likelihood=likelihood, step_size_res=step_size_res
         )
         lp = _phyland_logprior(log_par, m, prior)
         val = -(ll + lp)
@@ -1640,8 +2035,12 @@ function phylandml(
     prior::Union{Nothing,NamedTuple} = nothing,
     optimizer::Symbol = :lbfgs,
     hierarchical_init::Bool = true,
-    use_autodiff::Bool = true
+    use_autodiff::Bool = true,
+    conditioned_ace::Bool = true,
+    jump_method::Symbol = :vanloan
 )::PhylandFit
+    jump_method in (:vanloan, :endpoint) ||
+        throw(ArgumentError("jump_method must be :vanloan or :endpoint, got :$jump_method"))
     bt = collapse_singletons(tree_in)
     tts = tips2states(bt.tip_label; delimiter=delimiter, index=index, regex=regex)
     demes = tts.demes
@@ -1733,18 +2132,11 @@ function phylandml(
 
         # Verify warm start does not start worse than raw theta0_log
         eval_obj(lp_vec) = begin
-            th = _phyland_unpack_theta(lp_vec, m, design, id_to_pos, rate_mode)
-            tfgy = dm(th, nothing, t0, t1; res=10)
-            ll = _colik_pik_fgy_typed(
-                bdt, tfgy;
-                timeOfOriginBoundaryCondition=true, maxHeight=Inf,
-                forgiveAgtY=1.0, AgtY_penalty=0.0, step_size_res=10,
-                likelihood=likelihood,
-                eventTimes=precomp.eventTimes,
-                extantAtEvent_list=precomp.extantAtEvent_list,
-                nodesAtHeight=precomp.nodesAtHeight
+            ll = _phyland_eval_island_ll(
+                bdt, lp_vec, m, design, id_to_pos, rate_mode, dm, t0, t1, precomp;
+                likelihood=likelihood, step_size_res=10
             )
-            ll + _phyland_logprior(lp_vec, m, prior)
+            Float64(ll + _phyland_logprior(lp_vec, m, prior))
         end
         v_raw = eval_obj(theta0_log)
         v_warm = eval_obj(cand_start)
@@ -1774,20 +2166,29 @@ function phylandml(
     best_ll = res_full.best_val
     best_theta = _phyland_unpack_theta(best_log, m, design, id_to_pos, rate_mode)
 
-    # Ancestral state reconstruction via phydynR::ace
-    bdt_ace = ace(bdt, best_theta, dm; t0=t0, res=100, forgiveAgtY=1.0, AgtY_penalty=0.0, step_size_res=10, likelihood=likelihood)
+    # Ancestral state reconstruction via phydynR::ace (coalescent-conditioned by default)
+    tfgy_ace = dm(best_theta, nothing, t0, t1; res=100)
+    bdt_ace = ace(
+        bdt, tfgy_ace;
+        forgiveAgtY=1.0, AgtY_penalty=0.0, step_size_res=10,
+        likelihood=likelihood, conditioned=conditioned_ace
+    )
     ace_df = DataFrame(transpose(bdt_ace.acestates), Symbol.(demes))
 
-    # Expected directional lineage transitions across edges from ace posterior states
-    exp_jumps = zeros(Float64, m, m)
-    for e in 1:size(bdt_ace.tree.edge, 1)
-        p = bdt_ace.tree.edge[e, 1]
-        c = bdt_ace.tree.edge[e, 2]
-        pp = bdt_ace.acestates[:, p]
-        pc = bdt_ace.acestates[:, c]
-        if all(!isnan, pp) && all(!isnan, pc)
-            for k in 1:m, l in 1:m
-                k != l && (exp_jumps[k, l] += pp[k] * pc[l])
+    # Expected directional lineage transitions across edges
+    if jump_method === :vanloan
+        exp_jumps = expected_branch_jumps(bdt_ace, tfgy_ace; direction=:backward)
+    else
+        exp_jumps = zeros(Float64, m, m)
+        for e in 1:size(bdt_ace.tree.edge, 1)
+            p = bdt_ace.tree.edge[e, 1]
+            c = bdt_ace.tree.edge[e, 2]
+            pp = bdt_ace.acestates[:, p]
+            pc = bdt_ace.acestates[:, c]
+            if all(!isnan, pp) && all(!isnan, pc)
+                for k in 1:m, l in 1:m
+                    k != l && (exp_jumps[k, l] += pp[k] * pc[l])
+                end
             end
         end
     end
@@ -1844,17 +2245,11 @@ function confint_phylandml(
     function eval_at(val::Float64)
         log_par = copy(fit.logcoef)
         log_par[whichparm] = val
-        d = _phyland_unpack_theta(log_par, m, fit.design, id_to_pos, rate_mode)
-        tfgy = dm(d, nothing, t0, t1; res=10)
-        ll = _colik_pik_fgy_typed(
-            fit.bdt, tfgy;
-            forgiveAgtY=1.0, AgtY_penalty=0.0, step_size_res=10,
-            likelihood=likelihood,
-            eventTimes=precomp.eventTimes,
-            extantAtEvent_list=precomp.extantAtEvent_list,
-            nodesAtHeight=precomp.nodesAtHeight
+        ll = _phyland_eval_island_ll(
+            fit.bdt, log_par, m, fit.design, id_to_pos, rate_mode, dm, t0, t1, precomp;
+            likelihood=likelihood, step_size_res=10
         )
-        return ll + _phyland_logprior(log_par, m, prior)
+        return Float64(ll + _phyland_logprior(log_par, m, prior))
     end
 
     ll = [eval_at(g) for g in grid]
@@ -1905,19 +2300,9 @@ function laplace_confint_phylandml(
     p = length(x_hat)
 
     function neg_lpost(log_par::AbstractVector{T}) where {T<:Real}
-        th = _phyland_unpack_theta(log_par, m, fit.design, id_to_pos, rate_mode)
-        tfgy = dm(th, nothing, t0, t1; res=10)
-        ll = _colik_pik_fgy_typed(
-            fit.bdt, tfgy;
-            timeOfOriginBoundaryCondition=true,
-            maxHeight=Inf,
-            forgiveAgtY=1.0,
-            AgtY_penalty=0.0,
-            step_size_res=step_size_res,
-            likelihood=likelihood,
-            eventTimes=precomp.eventTimes,
-            extantAtEvent_list=precomp.extantAtEvent_list,
-            nodesAtHeight=precomp.nodesAtHeight
+        ll = _phyland_eval_island_ll(
+            fit.bdt, log_par, m, fit.design, id_to_pos, rate_mode, dm, t0, t1, precomp;
+            likelihood=likelihood, step_size_res=step_size_res
         )
         lp = _phyland_logprior(log_par, m, prior)
         return -(ll + lp)

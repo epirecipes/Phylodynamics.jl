@@ -8,6 +8,7 @@ using StableRNGs
 using DataFrames
 using CSV
 using LinearAlgebra
+using ForwardDiff
 
 include("documentation.jl")
 include("generic_framework.jl")
@@ -373,6 +374,68 @@ include("coalescent_symbolics.jl")
         @test all(isfinite, ens_mascot.summary.estimate)
         @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_mascot.summary))
         @test isapprox(sum(values(ens_mascot.root_probs)), 1.0; atol=1e-9)
+
+        # Tier 1 & Tier 2: exact Skygrowth Skyline :MASCOT fast-path & Bayesian RAM/Bactrian MCMC
+        sc_const = prepare_mascot_skyline_cache(bdt2; n_epochs=1)
+        B_test = [0.0 0.1; 0.05 0.0]
+        Ne_test = [0.5, 50.0]
+        ll_mascot_ref = mascot_colik(bdt2, Ne_test, B_test; rtol=1e-6, atol=1e-8)
+        ll_sc_const, rp_sc_const = mascot_skyline_colik(
+            bdt2, reshape(log.(Ne_test), 2, 1), B_test;
+            cache=sc_const, rate_mode=:backward, rtol=1e-6, atol=1e-8, return_root=true
+        )
+        @test abs(ll_sc_const - ll_mascot_ref) < 1e-10
+        @test isapprox(sum(rp_sc_const), 1.0; atol=1e-9)
+        @test all(x -> x >= 0.0, rp_sc_const)
+
+        # Forward vs backward exact equivalence in mascot_skyline_colik (constant flat 6-epoch Skygrowth)
+        F_test = zeros(2, 2)
+        F_test[1, 2] = B_test[2, 1] * Ne_test[2] / Ne_test[1]
+        F_test[2, 1] = B_test[1, 2] * Ne_test[1] / Ne_test[2]
+        sc_sky6 = prepare_mascot_skyline_cache(bdt2; n_epochs=6, n_rate_shifts=20)
+        ll_sc_fwd = mascot_skyline_colik(
+            bdt2, repeat(log.(Ne_test), 1, 6), F_test;
+            cache=sc_sky6, rate_mode=:forward, rtol=1e-6, atol=1e-8
+        )
+        @test abs(ll_sc_fwd - ll_mascot_ref) < 1e-4
+
+        # Non-flat time-varying Skygrowth returns finite logL and valid root probabilities
+        logne_tv = [log(0.5) log(1.0) log(2.0) log(1.5) log(0.8) log(0.6);
+                    log(40.0) log(30.0) log(20.0) log(25.0) log(35.0) log(50.0)]
+        ll_tv, rp_tv = mascot_skyline_colik(
+            bdt2, logne_tv, F_test;
+            cache=sc_sky6, rate_mode=:forward, rtol=1e-5, atol=1e-7, return_root=true
+        )
+        @test isfinite(ll_tv)
+        @test isapprox(sum(rp_tv), 1.0; atol=1e-9)
+
+        # Tier 1 Bayesian constant-island MCMC (mascot_mcmc)
+        mcmc_c = mascot_mcmc(
+            bdt2; n_epochs=1, rate_mode=:backward, n_steps=1200, burnin_frac=0.25, thin=10, seed=42
+        )
+        @test mcmc_c isa MascotMCMCResult
+        @test mcmc_c.n_samples >= 80
+        @test all(isfinite, mcmc_c.ne_median)
+        @test all(k -> mcmc_c.ne_hpd_lo[k] <= mcmc_c.ne_median[k] <= mcmc_c.ne_hpd_hi[k], 1:2)
+        @test isapprox(sum(mcmc_c.root_probs_mean), 1.0; atol=1e-6)
+        @test mcmc_c.accept_coord > 0.05
+
+        # Tier 2a Bayesian 6-epoch Skygrowth GMRF MCMC
+        mcmc_s = mascot_mcmc(
+            bdt2; n_epochs=6, rate_mode=:forward, n_steps=1200, burnin_frac=0.25, thin=10, seed=43
+        )
+        @test mcmc_s isa MascotMCMCResult
+        @test size(mcmc_s.logne_knot_samples, 3) == 6
+        @test all(isfinite, mcmc_s.ne_median)
+        @test isapprox(sum(mcmc_s.root_probs_mean), 1.0; atol=1e-6)
+
+        # Tier 2b Parallel multi-tree Bayesian Skyline posterior pooling
+        mcmc_ens = mascot_ensemble_mcmc(
+            [bdt2, bdt2]; n_epochs=6, rate_mode=:forward, n_steps=600, burnin_frac=0.25, thin=15, seed=44
+        )
+        @test mcmc_ens isa MascotMCMCResult
+        @test mcmc_ens.n_samples == 2 * (div(600 - floor(Int, 600 * 0.25), 15) + 1)
+        @test isapprox(sum(mcmc_ens.root_probs_mean), 1.0; atol=1e-6)
     end
 
     @testset "6. Reference Data Verification" begin

@@ -57,7 +57,10 @@ end
     phi_sym::Matrix{T},
     tfgy::TFGY{T},
     idx::Int,
-    min_y::Float64
+    min_y::Float64;
+    F_off::Union{Nothing,Matrix{T}} = nothing,
+    G_off::Union{Nothing,Matrix{T}} = nothing,
+    Y_cur::Union{Nothing,Vector{T}} = nothing
 )::Bool where {T<:Real}
     F = tfgy.Fs[idx]
     G = tfgy.Gs[idx]
@@ -67,11 +70,16 @@ end
     is_diag = true
     @inbounds for l in 1:m
         Yl = _primal_val(Y[l]) > min_y ? Y[l] : min_y_T
+        Y_cur !== nothing && (Y_cur[l] = Yl)
         inv_Yl = one(T) / Yl
         col_sum = zero(T)
         for k in 1:m
             if k != l
-                r = (F[k, l] + G[k, l]) * inv_Yl
+                fkl_y = F[k, l] * inv_Yl
+                gkl_y = G[k, l] * inv_Yl
+                F_off !== nothing && (F_off[k, l] = fkl_y)
+                G_off !== nothing && (G_off[k, l] = gkl_y)
+                r = fkl_y + gkl_y
                 R[k, l] = r
                 col_sum += r
                 Yk = _primal_val(Y[k]) > min_y ? Y[k] : min_y_T
@@ -82,6 +90,8 @@ end
                 end
             else
                 R[k, k] = zero(T)
+                F_off !== nothing && (F_off[k, k] = zero(T))
+                G_off !== nothing && (G_off[k, k] = zero(T))
                 phi_sym[k, k] = (T(2.0) * F[k, k]) * (inv_Yl * inv_Yl)
             end
         end
@@ -90,7 +100,8 @@ end
     return is_diag
 end
 
-# Exact Müller et al. (2018) Eq. 2 RHS for general (possibly off-diagonal) phi_sym
+# Exact Müller et al. (2018) Eq. 2 RHS for general (possibly off-diagonal) phi_sym,
+# with optional Volz (2012) finite-sample (1 - A[k]/Y[k]) depletion on off-diagonal F[k,l].
 @inline function _mascot_rhs_general!(
     dP::AbstractMatrix{T},
     P::AbstractMatrix{T},
@@ -100,9 +111,14 @@ end
     c_buf::Vector{T},
     is_diag_phi::Bool,
     m::Int,
-    n::Int
+    n::Int;
+    finite_sample_F::Bool = false,
+    F_off::Union{Nothing,Matrix{T}} = nothing,
+    G_off::Union{Nothing,Matrix{T}} = nothing,
+    Y_cur::Union{Nothing,Vector{T}} = nothing
 )::T where {T<:Real}
     z_T = zero(T)
+    one_T = one(T)
     half_T = T(0.5)
     @inbounds for k in 1:m
         s = z_T
@@ -110,6 +126,23 @@ end
             s += P[k, z]
         end
         A[k] = s
+    end
+    if finite_sample_F && !is_diag_phi && F_off !== nothing && G_off !== nothing && Y_cur !== nothing
+        @inbounds for l in 1:m
+            col_sum = z_T
+            for k in 1:m
+                if k != l
+                    Yk = Y_cur[k]
+                    uk_raw = (Yk - A[k]) / Yk
+                    uk_p = _primal_val(uk_raw)
+                    uk = uk_p <= 0.0 ? z_T : (uk_p >= 1.0 ? one_T : uk_raw)
+                    r = F_off[k, l] * uk + G_off[k, l]
+                    R[k, l] = r
+                    col_sum += r
+                end
+            end
+            R[l, l] = -col_sum
+        end
     end
     dL = z_T
     if is_diag_phi
@@ -481,7 +514,8 @@ function solvePikMASCOT(
     rtol::Float64 = 1e-4,
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6,
-    record_kernels::Bool = false
+    record_kernels::Bool = false,
+    finite_sample_F::Bool = false
 ) where {T<:Real}
     m, n = size(pik0)
     dt_tot = h1 - h0
@@ -516,6 +550,9 @@ function solvePikMASCOT(
     phi_sym = zeros(T, m, m)
     A = zeros(T, m)
     c_buf = zeros(T, m)
+    F_off = finite_sample_F ? zeros(T, m, m) : nothing
+    G_off = finite_sample_F ? zeros(T, m, m) : nothing
+    Y_cur = finite_sample_F ? zeros(T, m) : nothing
 
     P = Matrix{T}(pik0)
     @inbounds for z in 1:n
@@ -547,7 +584,7 @@ function solvePikMASCOT(
     B_mats = (record_kernels && T === Float64) ? [Matrix{Float64}(I, m, m) for _ in 1:n] : nothing
 
     last_idx = idx0
-    is_diag = _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y)
+    is_diag = _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     # Fast path: constant diagonal TFGY on [h0, h1]
     if is_const && is_diag
@@ -564,7 +601,8 @@ function solvePikMASCOT(
     dh_min = max(1e-12, dt_tot * 1e-9)
     neg_tol = -max(10.0 * atol, 1e-3)
 
-    dL1 = _mascot_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n)
+    dL1 = _mascot_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n;
+                               finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     max_rate = 0.0
     @inbounds for k in 1:m
@@ -605,11 +643,12 @@ function solvePikMASCOT(
         if !is_const
             idx = _fgy_index_at_height(h_eval, hres, treeT)
             if idx != last_idx
-                is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx, min_y)
+                is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
                 last_idx = idx
             end
         end
-        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag, m, n)
+        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag, m, n;
+                                    finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     end
 
     while h < h1 - h_eps && steps < max_steps

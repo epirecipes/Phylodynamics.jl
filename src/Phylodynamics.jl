@@ -131,6 +131,25 @@ export PhyloTree,
        # Analytical Coalescent ODEs
        solve_coalescent_odes,
 
+       # Generalized Linear Chain Trick (GLCT) phase-type models
+       PhaseTypeSpec,
+       nstages,
+       ph_moments,
+       ph_survival,
+       ph_pdf,
+       beta0_for_R0,
+       beta0_for_growth_rate,
+       exact_growth_rate,
+       stable_stage_distribution,
+       ph_exponential,
+       ph_erlang,
+       ph_hyperexponential,
+       ph_erlang_mixture,
+       ph_seir,
+       ph_peaked_shedding,
+       build_glct_sir_system,
+       solve_glct_tfgy,
+
        # Binary character inference
        parsimony_counts,
        fit_mk2_ml
@@ -142,6 +161,7 @@ include("mascot_ode.jl")
 include("stochastic_mapping.jl")
 include("skyline_island.jl")
 include("reaction_network.jl")
+include("glct.jl")
 include("remaster.jl")
 include("coalescent_moments.jl")
 include("inference.jl")

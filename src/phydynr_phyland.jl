@@ -791,6 +791,8 @@ function _colik_pik_fgy_typed(
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
     finiteSizeCorrection::Bool = false,
+    finite_sample_F::Bool = false,
+    sampleStates::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
     rtol::Float64 = 1e-4,
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6,
@@ -810,10 +812,14 @@ function _colik_pik_fgy_typed(
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
 
+    ssts = sampleStates === nothing ? bdt_in.sampleStates : sampleStates
+    size(ssts) == (bdt_in.n, bdt_in.m) ||
+        throw(ArgumentError("sampleStates must have size ($(bdt_in.n), $(bdt_in.m)), got $(size(ssts))"))
+
     ntot = bdt_in.n + bdt_in.Nnode
     mstates = fill(T(NaN), bdt_in.m, ntot)
     @inbounds for j in 1:bdt_in.n, k in 1:bdt_in.m
-        mstates[k, j] = T(bdt_in.sampleStates[j, k])
+        mstates[k, j] = T(ssts[j, k])
     end
 
     if eventTimes === nothing || extantAtEvent_list === nothing || nodesAtHeight === nothing
@@ -855,7 +861,7 @@ function _colik_pik_fgy_typed(
             end
         elseif likelihood === :MASCOT
             pik0 = Matrix{T}(view(mstates, :, extantLines))
-            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y)
+            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y, finite_sample_F=finite_sample_F)
             mstates[:, extantLines] .= pikl.pik
             L += pikl.L
         else
@@ -942,15 +948,26 @@ function colik_pik_fgy(
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
     finiteSizeCorrection::Bool = false,
+    finite_sample_F::Bool = false,
+    sampleStates::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
     rtol::Float64 = 1e-4,
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6,
     record_branch_kernels::Bool = false
 ) where {T<:Real}
-    if T !== Float64
-        returnTree && throw(ArgumentError("returnTree=true requires TFGY{Float64}, got TFGY{$T}"))
+    T_eff = sampleStates === nothing ? T : promote_type(T, eltype(sampleStates))
+    if T_eff !== Float64
+        returnTree && throw(ArgumentError("returnTree=true requires Float64 TFGY and sampleStates, got $T_eff"))
+        tfgy_eff = T_eff === T ? tfgy : TFGY{T_eff}(
+            tfgy.times,
+            [Matrix{T_eff}(F) for F in tfgy.Fs],
+            [Matrix{T_eff}(G) for G in tfgy.Gs],
+            [Vector{T_eff}(Y) for Y in tfgy.Ys],
+            [Vector{T_eff}(d) for d in tfgy.deaths],
+            tfgy.demes
+        )
         return _colik_pik_fgy_typed(
-            bdt_in, tfgy;
+            bdt_in, tfgy_eff;
             timeOfOriginBoundaryCondition=timeOfOriginBoundaryCondition,
             maxHeight=maxHeight,
             forgiveAgtY=forgiveAgtY,
@@ -958,6 +975,8 @@ function colik_pik_fgy(
             step_size_res=step_size_res,
             likelihood=likelihood,
             finiteSizeCorrection=finiteSizeCorrection,
+            finite_sample_F=finite_sample_F,
+            sampleStates=sampleStates,
             rtol=rtol,
             atol=atol,
             min_y=min_y
@@ -982,8 +1001,11 @@ function colik_pik_fgy(
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
 
+    ssts_f = sampleStates === nothing ? bdt.sampleStates : Float64.(sampleStates)
+    size(ssts_f) == (bdt.n, bdt.m) ||
+        throw(ArgumentError("sampleStates must have size ($(bdt.n), $(bdt.m)), got $(size(ssts_f))"))
     fill!(bdt.lstates, NaN)
-    bdt.lstates[:, 1:bdt.n] .= transpose(bdt.sampleStates)
+    bdt.lstates[:, 1:bdt.n] .= transpose(ssts_f)
     bdt.mstates .= bdt.lstates
     fill!(bdt.ustates, 0.0)
 
@@ -1028,7 +1050,8 @@ function colik_pik_fgy(
             end
         elseif likelihood === :MASCOT
             pik0 = Matrix{Float64}(view(bdt.mstates, :, extantLines))
-            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y, record_kernels=record_branch_kernels)
+            pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y,
+                                  record_kernels=record_branch_kernels, finite_sample_F=finite_sample_F)
             bdt.mstates[:, extantLines] .= pikl.pik
             if record_branch_kernels
                 for j in 1:length(extantLines)

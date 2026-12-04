@@ -8,6 +8,7 @@ using StableRNGs
 using DataFrames
 using CSV
 using LinearAlgebra
+using ForwardDiff
 
 include("documentation.jl")
 include("generic_framework.jl")
@@ -428,5 +429,7 @@ include("coalescent_symbolics.jl")
             end
         end
     end
+
+    include("glct_and_ad_tips.jl")
 
 end

@@ -92,6 +92,12 @@ export PhyloTree,
        colik_pik,
        colik_pik_fgy,
        mascot_colik,
+       MascotSkylineCache,
+       prepare_mascot_skyline_cache,
+       mascot_skyline_colik,
+       MascotMCMCResult,
+       mascot_mcmc,
+       mascot_ensemble_mcmc,
        ace,
        expected_ctmc_jumps,
        expected_branch_jumps,
@@ -139,6 +145,7 @@ include("types_and_trees.jl")
 include("coalescent_base.jl")
 include("phydynr_phyland.jl")
 include("mascot_ode.jl")
+include("bayesian_mascot.jl")
 include("stochastic_mapping.jl")
 include("skyline_island.jl")
 include("reaction_network.jl")
